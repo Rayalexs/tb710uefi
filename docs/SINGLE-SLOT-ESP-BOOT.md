@@ -84,7 +84,7 @@ salt `b344ddc1`、rollback `1736035200`、三条 prop）与生产基线一致。
 ## 5. 引导阶段关机 PD 快充（纯 UEFI，无 Linux/initramfs）
 
 关机插电时不进 Linux、不进普通菜单，第一级引导阶段直接由 **UEFI + ADSP 自主完成 Type-C/PD 协商**，
-外接充电器表实测 **35–38 W** 快充（生产 `boot_a` `9501f521…`、ESP `MENU.EFI` `99a8c88c…`）：
+外接充电器表实测 **35–38 W** 快充（生产 `boot_a` `9501f521…`、ESP `MENU.EFI` `2912e0b2…`）：
 
 1. **判据**：`Tb710fuMenuLauncher.c::MenuPonIsCharger()` 通过 SPMI MMIO
    （CORE `0x0C400000` / CONFIG `0x0C42D000` / OBS `0x0C440000`, stride `0x20`）
@@ -114,8 +114,11 @@ salt `b344ddc1`、rollback `1736035200`、三条 prop）与生产基线一致。
      `DroidSans-Bold.ttf` SDF（`gen_font_sdf.py`，em=256 / spread=10，含 `P`/`D`）。
 5. **电池驱动修复**（`Drivers/Tb710fuBatteryDxe/Tb710fuBatteryDxe.c`）：切通道前清陈旧 EOC、
    二次转换丢弃首次（修双态功率跳变）、去功率粘滞，配合 `PcdAdc5Sid/Base`、`PcdPmicChargerSid`。
-6. **按键**：50 ms 轮询，短按电源键熄/亮屏，15 s 无操作自动熄屏，
-   **长按电源 2 s** 清充电标志并冷复位进菜单，拔电持续 4 s 关机。
+6. **按键与拔电自动关机**：50 ms 轮询，短按电源键熄/亮屏，15 s 无操作自动熄屏，
+   **长按电源 2 s** 清充电标志并冷复位进菜单；拔电自动关机采用已验证的 VBAT 过压充电门控
+   `HasBase && (mChgOnCount == 0U)`（`CHG_POLL_MS=500`、`CHG_UNPLUG_MS=4000`，4 s 消抖），
+   取代早期会误关机的 ADC PowerMw 判据，超时黑屏 + 关背光 + `EfiResetShutdown`；
+   基线 `battery.cap` 缺失时不触发关机。
 7. **测试接口保留**：`Tb710fuAdspPil.c` 中 `TbEspWriteStatus()` 与全部 `PD_*` 测试入口
    （`ForceChargerOnce`/`RpmhProbe`/`ScmAbiProbe`/`GlinkProbe`/`PowerCalLog`/`DiagAutoExit`/
    `QrtrPdr`/`UcsiPd`/`ChargerDiagDump`/`VbusProbe`）仅在生产态函数首部早返回关闭，源码全保留；

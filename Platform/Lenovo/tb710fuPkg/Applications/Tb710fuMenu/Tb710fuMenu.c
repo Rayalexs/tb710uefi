@@ -1928,9 +1928,28 @@ RunUefiChargerUi (
         }
       }
 
-      /* Unplug auto-shutdown disabled: ADC-based PowerMw can read 0 while
-       * charger is attached, which previously caused a reboot loop. */
-      UnplugMs = 0;
+      /* Re-enable unplug shutdown using the reliable VBAT-overvoltage
+       * charging gate (mChgOnCount>=3 when attached, 0 when unplugged),
+       * replacing the old ADC PowerMw check that caused false shutdowns.
+       * Require battery.cap baseline so a missing baseline never shuts down. */
+      if (HasBase && (mChgOnCount == 0U)) {
+        UnplugMs += CHG_POLL_MS;
+        if (UnplugMs >= CHG_UNPLUG_MS) {
+          SerialPrint ("CHARGER: unplugged -> shutdown\r\n");
+          ChargerFlushBlack ();
+          gBS->Stall (60000);
+          if (mPanelPower != NULL) {
+            mPanelPower->SetBrightness (mPanelPower, 0);
+          }
+          gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+          (VOID)MenuSmc4 (0x84000008ULL, 0, 0, 0, NULL);
+          while (TRUE) {
+            gBS->Stall (100000);
+          }
+        }
+      } else {
+        UnplugMs = 0;
+      }
       /* Re-evaluate charging gate after the power reading update */
       Charging = (mChgOnCount >= 3U);
       if (Charging != LastCharging) {
