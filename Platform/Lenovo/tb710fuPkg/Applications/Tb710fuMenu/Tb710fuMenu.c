@@ -1781,6 +1781,7 @@ RunUefiChargerUi (
   UINT32  PowerMw = 0;
   UINT32  LastWattStep = 0xFFFFFFFFU;
   BOOLEAN LastCharging = FALSE;
+  BOOLEAN LastPd = FALSE;
   BOOLEAN ScreenOn = TRUE;
   BOOLEAN LastPower = FALSE;
   BOOLEAN ArmLongPress = FALSE;
@@ -1832,6 +1833,7 @@ RunUefiChargerUi (
   mChgSocMilliPct = HasBase ? (BasePct * 1000U) : 0U;
   mChgOnCount = 0U;
   mChgPd = FALSE;
+  LastPd = FALSE;
   if (HasBase) {
     CHAR8  Msg[96];
     AsciiSPrint (Msg, sizeof (Msg),
@@ -1955,6 +1957,10 @@ RunUefiChargerUi (
       if (Charging != LastCharging) {
         LastCharging = Charging;
         Dirty = TRUE;
+      }
+      if (mChgPd != LastPd) {
+        LastPd = mChgPd;
+        Dirty = TRUE;          /* redraw static cache for PD glyph */
       }
     }
 

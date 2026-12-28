@@ -84,7 +84,7 @@ salt `b344ddc1`、rollback `1736035200`、三条 prop）与生产基线一致。
 ## 5. 引导阶段关机 PD 快充（纯 UEFI，无 Linux/initramfs）
 
 关机插电时不进 Linux、不进普通菜单，第一级引导阶段直接由 **UEFI + ADSP 自主完成 Type-C/PD 协商**，
-外接充电器表实测 **35–38 W** 快充（生产 `boot_a` `9501f521…`、ESP `MENU.EFI` `2912e0b2…`）：
+外接充电器表实测 **35–38 W** 快充（生产 `boot_a` `9501f521…`、ESP `MENU.EFI` `f4e8f6b0…`）：
 
 1. **判据**：`Tb710fuMenuLauncher.c::MenuPonIsCharger()` 通过 SPMI MMIO
    （CORE `0x0C400000` / CONFIG `0x0C42D000` / OBS `0x0C440000`, stride `0x20`）
@@ -110,7 +110,9 @@ salt `b344ddc1`、rollback `1736035200`、三条 prop）与生产基线一致。
    - **不显示功率数字**：UEFI 阶段 SID7 充电器寄存器 `0x1000..0x10FF` 全不可读，ADC5 VBUS 通道恒 0，
      AP 侧 qrtr-ns/PDR 无 ADSP 回应，不存在真实功率/PD 电压遥测源，故不打印假瓦数；
    - 闪电右移 1 个 SDF 字宽并下移半字高，仅在推断为 PD 快充（充电门控成立且
-     `VBAT >= BaseMv + 90mV`）时在其右侧显示粗体 `PD`；字库为 16 字形
+     `VBAT >= BaseMv + 90mV`）时在其右侧显示粗体 `PD`；`RunUefiChargerUi()` 跟踪
+     `LastPd`，`mChgPd` 变化时置 `Dirty` 触发静态层缓存重绘，避免跨 +90 mV 后不显示 PD；
+     字库为 16 字形
      `DroidSans-Bold.ttf` SDF（`gen_font_sdf.py`，em=256 / spread=10，含 `P`/`D`）。
 5. **电池驱动修复**（`Drivers/Tb710fuBatteryDxe/Tb710fuBatteryDxe.c`）：切通道前清陈旧 EOC、
    二次转换丢弃首次（修双态功率跳变）、去功率粘滞，配合 `PcdAdc5Sid/Base`、`PcdPmicChargerSid`。
