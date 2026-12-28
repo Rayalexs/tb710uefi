@@ -4,15 +4,15 @@
 本分支 fork 自 [limingerf/unixnu-tb710uefi](https://github.com/limingerf/unixnu-tb710uefi)
 （`4c8a60c`），基于 [Project-Silicium/Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium)
 的 EDK2 基座，但**已把上游的「A/B 双槽切换 + KernelSU 模块回票」整套工作机制替换为
-「单槽常驻 + 引导内核全放 ESP + 第一级引导阶段关机充电 + 免解锁 AVB 链」**。
+「单槽常驻 + 引导内核全放 ESP + 纯 UEFI 关机 PD 快充 + 免解锁 AVB 链」**。
 
 > 权威机制说明与内存握手地址见 [`docs/SINGLE-SLOT-ESP-BOOT.md`](docs/SINGLE-SLOT-ESP-BOOT.md)。
 > `feat/single-slot-esp-boot` 分支已在 TB710FU（8 GiB，仅 A 槽可启动、Bootloader 上锁）
-> 真机完成 **Android / Linux / 关机充电** 三条路径端到端验证。
+> 真机完成 **Android / Linux / 关机 PD 快充** 三条路径端到端验证。
 
-## 与上游 `main` 的机制差异
+## 与旧 `main` 的机制差异
 
-| 维度 | 上游 `main` | 本分支（已删除切槽） |
+| 维度 | 旧 `main` | 本分支（已删除切槽） |
 |---|---|---|
 | 启动槽 | `boot_b` 固件 ↔ `boot_a` 安卓来回切槽 | **始终 A 槽启动**，不切槽、不碰 GPT / `bBootLunEn` |
 | 选系统 | `DoSlotSwitch()` 改 TypeGUID + `bBootLunEn` + 冷复位 | **直接内存交棒**：同一次启动内跳内核入口，无重启 |
@@ -20,7 +20,7 @@
 | 切槽代码 | `Tb710fuSlotDxe`、`Tb710fuSlotSetActive()`、`resetslot` 菜单/串口、UFS `SetBootLun` | **全部删除**；`Tb710fuBootSlotLib` 只保留只读查询与 misc BCB 写入 |
 | `boot_a` | 安卓内核在 `boot_a`，UEFI FD 在 `boot_b` | **只放第一级引导**（4 KiB 占位 + 112 B Shim + 3 MiB FD，gzip 15.2→1.23 MiB，AVB 基线不变） |
 | 内核/菜单 | 各自随 `boot_a`/`boot_b` 刷写 | **全部放 ESP**：`ANDROID.IMG`、`MENU.EFI`、GRUB、Arch 内核/initrd/DTB；改菜单只换 ESP 文件 |
-| 关机充电 | 依赖 ABL / 安卓 charger | **第一级引导接管**：SDAM PON 判据 + Linux 样式 UEFI 充电 UI |
+| 关机充电 | 依赖 ABL / 安卓 charger | **第一级引导接管**：SDAM PON 判据 + ADSP 自主 PD 协商，纯 UEFI 35–38 W 快充 |
 | Bootloader | 需解锁或改 vbmeta | **全程上锁免解锁**：沿用 testkey AVB 链重签 `boot_a` |
 
 **改动原因**：本机硬前提只能从 A 槽启动，上游双槽机制在 A 槽写 UEFI 后选安卓切到 B 槽会直接黑屏；
