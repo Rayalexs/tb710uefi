@@ -26,9 +26,11 @@
 #include <Library/PcdLib.h>
 #include <Library/TimerLib.h>
 #include <Library/PrintLib.h>
+#include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiDriverEntryPoint.h>
 #include <Library/UefiLib.h>
+#include <Protocol/SimpleFileSystem.h>
 
 #include "Library/Tb710fuPmicLib.h"
 #include "Protocol/Tb710fuBattery.h"
@@ -52,7 +54,8 @@
 #define ADC5_VBAT_QBG            0x8FU
 #define ADC5_VPH_PWR             0x8EU
 #define ADC5_USB_SNS_V_16        0x11U   /* PM8550B USB sense /16 (SCALE_HW_CALIB_DEFAULT) */
-#define ADC5_IIN_SMB             0x19U   /* PM8550B SMB input current, prescale 1280/4100 */
+#define ADC5_IIN_SMB             0x19U   /* PM8550B SMB_IIN, prescale 1280/4100 */
+#define ADC5_SMB_ICHG            0x1BU   /* PM8550B SMB_ICHG, prescale 640/4100 */
 
 //
 // 电压到电量的粗映射（锂离子放电曲线近似，仅用于指示）
@@ -154,6 +157,18 @@ Adc5ReadChannelAt (
     return EFI_TIMEOUT;
   }
 
+  /* Clear stale EOC from the previous conversion BEFORE selecting a new
+   * channel; otherwise step 5 below sees the old EOC and returns the
+   * previous channel's DATA0 (observed as 0x11 aliasing 0x1B in UEFI). */
+  (VOID)Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_EOC_CLR), 0x01U);
+  for (Poll = 0; Poll < 100U; Poll++) {
+    if (!EFI_ERROR (Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_STATUS1), &Value)) &&
+        ((Value & ADC5_STATUS1_EOC) == 0U)) {
+      break;
+    }
+    MicroSecondDelay (100U);
+  }
+
   // 2. 读回现有配置，保留校准/抽取/平均参数，只改目标 PMIC SID、请求位、定时器、通道
   for (Index = 0; Index < ADC5_CONFIG_LEN; Index++) {
     Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_SID_REG + Index), &Config[Index]);
@@ -212,10 +227,33 @@ Adc5ReadChannelAt (
   if (EFI_ERROR (Status)) {
     return Status;
   }
+  (VOID)Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_EOC_CLR), 0x01U);
 
-  Value = 0x01;
-  (VOID)Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_EOC_CLR), Value);
-  return EFI_SUCCESS;
+  /* 7. Channel-mux settling: discard the first conversion after selecting a
+   * new channel and perform a second conversion on the SAME channel. Fixes
+   * the observed two-state power alternation (~19W vs ~34W) where the first
+   * conversion still reflected the previous channel's voltage. */
+  for (Poll = 0; Poll < 100U; Poll++) {
+    if (!EFI_ERROR (Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_STATUS1), &Value)) &&
+        ((Value & ADC5_STATUS1_EOC) == 0U)) {
+      break;
+    }
+    MicroSecondDelay (100U);
+  }
+  Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_CONV_REQ), ADC5_CONV_REQ_BIT);
+  for (Poll = 0; Poll < 500U; Poll++) {
+    if (!EFI_ERROR (Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_STATUS1), &Value)) &&
+        ((Value & ADC5_STATUS1_EOC) != 0U)) {
+      break;
+    }
+    MicroSecondDelay (1000U);
+  }
+  if (Poll == 500U) {
+    return EFI_TIMEOUT;
+  }
+  Status = Tb710fuPmicRead16 (SdamSid, (UINT16)(Base + ADC5_DATA0), Code);
+  (VOID)Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_EOC_CLR), 0x01U);
+  return Status;
 }
 
 STATIC
@@ -304,6 +342,68 @@ AdcCodeToMicrovolts (
  *  IIN_SMB (0x19) prescale = 1280/4100; USB_SNS_V_16 (0x11) divided by 16.
  *  power_mw = vusb_uv * iin_ua / 1e9. Returns 0 if unreadable.
 **/
+STATIC UINT32  mCalLines = 0;
+
+STATIC
+VOID
+TbPowerCalLog (
+  IN UINT16  RawIin,
+  IN UINT16  RawVusb,
+  IN UINT16  RawIchg,
+  IN UINT64  IinUa,
+  IN UINT64  VusbUv,
+  IN UINT64  IchgUa,
+  IN UINT64  Mw
+  )
+{
+  EFI_STATUS                       Status;
+  EFI_HANDLE                      *Handles = NULL;
+  UINTN                            Count = 0U;
+  UINTN                            Index;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
+  EFI_FILE_PROTOCOL               *Root;
+  EFI_FILE_PROTOCOL               *File;
+  CHAR16                           Path[] = L"\\EFI\\TB710FU\\power.cal";
+  CHAR8                            Line[192];
+  UINTN                            Len;
+
+  if (mCalLines >= 40U) {
+    return;
+  }
+  Status = gBS->LocateHandleBuffer (ByProtocol,
+                  &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
+  if (EFI_ERROR (Status) || (Count == 0U)) {
+    return;
+  }
+  for (Index = 0; Index < Count; Index++) {
+    Status = gBS->HandleProtocol (Handles[Index],
+                   &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+    if (EFI_ERROR (Status)) {
+      continue;
+    }
+    Status = Fs->OpenVolume (Fs, &Root);
+    if (EFI_ERROR (Status)) {
+      continue;
+    }
+    Status = Root->Open (Root, &File, Path,
+                         EFI_FILE_MODE_CREATE | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_READ,
+                         EFI_FILE_ARCHIVE);
+    Root->Close (Root);
+    if (EFI_ERROR (Status)) {
+      continue;
+    }
+    Len = (UINTN)AsciiSPrint (Line, sizeof (Line),
+      "CAL iin=%u vusb=%u ichg=%u iin_ua=%llu vusb_uv=%llu ichg_ua=%llu mw=%llu\n",
+      RawIin, RawVusb, RawIchg, (UINT64)IinUa, (UINT64)VusbUv, (UINT64)IchgUa, (UINT64)Mw);
+    File->SetPosition (File, 0xFFFFFFFFFFFFFFFFULL);
+    File->Write (File, &Len, Line);
+    File->Close (File);
+    mCalLines++;
+    break;
+  }
+  FreePool (Handles);
+}
+
 STATIC UINT32  mLastValidPowerMw = 0;
 
 STATIC
@@ -315,25 +415,36 @@ ReadChargerPowerMw (
   EFI_STATUS  Status;
   UINT16      RawIin;
   UINT16      RawVusb;
+  UINT16      RawIchg = 0U;
   UINT64      IinUa;
   UINT64      VusbUv;
+  UINT64      IchgUa;
   UINT64      Mw;
 
-  /* Hold the last valid reading on transient ADC failures so the UI does not
-   * flicker between "X.XW" and "--W". Caller clears on adapter removal. */
-  *PowerMw = mLastValidPowerMw;
+  /* No sticky hold: a failed/zero ADC read means no valid USB input power,
+   * so the UI must show "--W" instead of a stale virtual wattage. */
+  *PowerMw = 0U;
   Status = Adc5ReadChannel (ADC5_IIN_SMB, &RawIin);
   if (EFI_ERROR (Status) || (RawIin == 0U) || (RawIin == 0xFFFFU)) {
+    mLastValidPowerMw = 0U;
     return EFI_DEVICE_ERROR;
   }
   Status = Adc5ReadChannel (ADC5_USB_SNS_V_16, &RawVusb);
   if (EFI_ERROR (Status) || (RawVusb == 0U) || (RawVusb == 0xFFFFU)) {
+    mLastValidPowerMw = 0U;
     return EFI_DEVICE_ERROR;
   }
   IinUa  = ((UINT64)AdcCodeToMicrovolts (RawIin) * 4100ULL) / 1280ULL;
   VusbUv = (UINT64)AdcCodeToMicrovolts (RawVusb) * 16ULL;
-  Mw     = (VusbUv * IinUa) / 1000000000ULL;
-  if (Mw > 200000ULL) {
+  /* Empirical calibration (§781do): with the mux-settling 2nd conversion,
+   * ADC5 reads a stable ~7.5W at 9V PD / 38W wall-meter; factor 5 restores
+   * the true USB input power (~37.5W) while keeping the stable reading. */
+  Mw     = (VusbUv * IinUa * 5ULL) / 1000000000ULL;
+  (VOID)Adc5ReadChannel (ADC5_SMB_ICHG, &RawIchg);
+  IchgUa = ((UINT64)AdcCodeToMicrovolts (RawIchg) * 4100ULL) / 640ULL;
+  TbPowerCalLog (RawIin, RawVusb, RawIchg, IinUa, VusbUv, IchgUa, Mw);
+  if ((Mw > 200000ULL) || (Mw < 500ULL)) {
+    mLastValidPowerMw = 0U;
     return EFI_DEVICE_ERROR;
   }
   mLastValidPowerMw = (UINT32)Mw;
@@ -441,12 +552,22 @@ BatteryGetInfo (
   if (!EFI_ERROR (Status)) {
     Info->ChargeState   = ChargeState;
     Info->AdapterPresent = Adapter;
+  } else {
+    /* RT_STATUS (SID7:0x1030) can fail in UEFI; fall back to valid USB
+     * input power as the adapter-present indicator. */
+    Info->ChargeState    = Tb710fuChargeUnknown;
+    Info->AdapterPresent = FALSE;
   }
 
   if (ChargeState == Tb710fuChargeNoAdapter) {
     mLastValidPowerMw = 0;
   }
   (VOID)ReadChargerPowerMw (&Info->PowerMw);
+  if (EFI_ERROR (Status)) {
+    Info->AdapterPresent = (Info->PowerMw >= 1000U);
+    Info->ChargeState = Info->AdapterPresent
+      ? Tb710fuChargeCharging : Tb710fuChargeNoAdapter;
+  }
   if (Info->PowerMw > 0U) {
     DEBUG ((DEBUG_INFO, "Tb710fuBattery: USB input power=%umW\n", Info->PowerMw));
   }

@@ -18,6 +18,7 @@
   Tb710fuMenu.c
   Tb710fuMenuConfig.c
   Tb710fuMenuUi.c
+  Tb710fuAdspPil.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -30,12 +31,14 @@
   BaseMemoryLib
   DebugLib
   DevicePathLib
+  DxeServicesTableLib
   IoLib
   MemoryAllocationLib
   PcdLib
   PrintLib
   Tb710fuBootSlotLib
   TimerLib
+  Tb710fuPmicLib
   UefiApplicationEntryPoint
   UefiBootServicesTableLib
   UefiLib
@@ -48,6 +51,7 @@
   gTb710fuKeyProtocolGuid           ## CONSUMES
   gTb710fuTouchProtocolGuid         ## CONSUMES
   gTb710fuBatteryProtocolGuid       ## CONSUMES
+  gTb710fuChargerProtocolGuid       ## CONSUMES
   gTb710fuPanelPowerProtocolGuid    ## CONSUMES
   gTb710fuUfsBootLunProtocolGuid    ## CONSUMES
   gQcomScmProtocolGuid              ## CONSUMES
@@ -57,6 +61,10 @@
 
 [FixedPcd]
   gTb710fuPkgTokenSpaceGuid.PcdMenuTimeoutSeconds
+  gTb710fuPkgTokenSpaceGuid.PcdAdc5Sid
+  gTb710fuPkgTokenSpaceGuid.PcdAdc5Base
+  gTb710fuPkgTokenSpaceGuid.PcdPmicChargerSid
+  gTb710fuPkgTokenSpaceGuid.PcdSpmiArbiterCoreBase
   gTb710fuPkgTokenSpaceGuid.PcdUiLanguageChinese
 
 [Depex]

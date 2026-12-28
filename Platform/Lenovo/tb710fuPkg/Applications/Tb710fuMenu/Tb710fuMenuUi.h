@@ -152,6 +152,7 @@ UiRenderCharger (
   IN BOOLEAN                   Charging,
   IN BOOLEAN                   ScreenOn,
   IN UINT32                    PowerMw,
+  IN BOOLEAN                   Pd,
   IN BOOLEAN                   AnimateOnly,
   IN UINT32                    PhaseMs
   );

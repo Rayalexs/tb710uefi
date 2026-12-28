@@ -34,10 +34,10 @@
 | ESP 外置菜单 `MENU.EFI`（3 s 倒计时中文菜单，SDF 抗锯齿中文字库） | ✅ **实机验证**：日常更新只需替换 `\EFI\TB710FU\MENU.EFI` |
 | 原厂安卓从 ESP 直接交棒（`\EFI\TB710FU\ANDROID.IMG` → `0x90000000`） | ✅ **实机验证**：ADB 在线；位置无关 ARM64 Image，不切槽、不重启、不碰 GPT |
 | Linux 从 ESP GRUB 启动（`\EFI\BOOT\BOOTAA64.EFI` → Arch 内核/initrd/DTB） | ✅ **实机验证**：GRUB `timeout=0` 隐藏菜单，默认 3 s 超时进 Arch |
-| 引导阶段关机充电（PMK8550 SDAM_5/6 PON 判据 + Linux 样式充电 UI） | ✅ **实机验证**：关机插电进充电 UI；真实功率 `--W`；长按电源 2 s 回菜单、拔电 4 s 关机；交棒安卓时等长中和 `androidboot.mode=charger` |
+| 纯 UEFI 关机 PD 快充（SDAM_5/6 PON 判据 + ADSP PIL/QMP/SMP2P/GLINK 自主 PD 协商） | ✅ **实机验证**：无需 Linux/initramfs，外接表实测 **35–38 W**；粗体电量数字限幅缓升 80% + 闪电与粗体 `PD`；长按电源 2 s 回菜单、拔电 4 s 关机；交棒安卓时等长中和 `androidboot.mode=charger` |
 | 免解锁 AVB testkey 链（锁 BL 更新 `boot_a`） | ✅ **实机验证**：`unlocked:no` / `flash.locked=1` / `verifiedbootstate=green` |
 | 显示（复用 ABL 扫描输出发布 GOP，3200×2000 / 32bpp，静默启动） | ✅ **实机验证** |
-| 电池 / 充电功率（PMK8550 `SID 0` + PM8550B `SID 7`，真实 USB 输入功率） | ✅ **实机验证** |
+| 电池（PMK8550 `SID 0` + PM8550B `SID 7`；ADC5 EOC 清除 + 二次转换丢弃首次） | ✅ **实机验证**：电量基线取 ESP `battery.cap`；UEFI 阶段无真实功率/PD 电压遥测源，故不显示假功率 |
 | 触控（NT36532 轮询，TLMM GPIO Bit-Bang SPI4 + 内置 FV 固件兜底） | ✅ 内置 `novatek_nt36532_fw.bin` |
 | 面板电源 / 背光（i2c6：AW37504 + SY7758 探测） | ✅ **实机验证** |
 | 按键（SPMI 采样 + SimpleTextIn/InputEx） | ✅ **实机验证** |
@@ -51,7 +51,9 @@
 上电 → XBL → ABL 加载 boot_a（Android boot v4 / AVB testkey 链）
   → BaseImage BL → 112B SamePkgBootShim（4 字节拷贝 3MiB FD 到 0xA7100000）
   → 第一级 FD: Tb710fuMenuLauncher（BDS PcdBootManagerMenuFile 自动执行）
-      ├─ SDAM_5/6 PON 判关机充电 → 0x81CE4500 标志 → ESP MENU.EFI 充电 UI（不引导 Linux）
+      ├─ SDAM_5/6 PON 判关机充电 → 0x81CE4500 标志 → ESP MENU.EFI 充电 UI
+      │    └─ Tb710fuAdspPil.c: RPMH 五票 → AOSS QMP → QSEE PAS → SMEM/SMP2P → GLINK INTENT_REUSE
+      │       → ADSP 自主拉起 charger_pd 完成 Type-C/PD 协商（35–38W，无 Linux/initramfs）
       ├─ 加载 \EFI\TB710FU\MENU.EFI（3s 中文菜单）
       │    ├─ Linux → \EFI\BOOT\BOOTAA64.EFI (GRUB) → Arch 内核/initrd/DTB (ESP)
       │    └─ Android → \EFI\TB710FU\ANDROID.IMG → 0x90000000 → 写 0x81CE4400 请求 → 返回第一级 FD
@@ -62,6 +64,11 @@
   `pack_boot_a_esp_android.py` 继承设备 AVB 基线（`SHA256_RSA4096`、salt `b344ddc1…`、
   rollback `1736035200`、三条 prop）用同一 testkey 重签 `boot_a`，锁着的 ABL 验签通过。
   详见 `docs/SINGLE-SLOT-ESP-BOOT.md` §8。
+- **关机 PD 快充要点**：电量基线取 ESP `\EFI\TB710FU\battery.cap`；`VBAT > BaseMv + 60mV`
+  且连续 3 次 500 ms 采样确认充电，按 `0.03%/mV` 限幅缓升至 80% 上限；不显示假功率数字，
+  仅在 `VBAT >= BaseMv + 90mV` 推断为 PD 快充时于闪电右侧显示粗体 `PD`；
+  UEFI 阶段 SID7 充电器寄存器全不可读、ADC5 VBUS 通道恒 0、ADSP QRTR 无回应，
+  因此不存在真实功率/PD 电压遥测源；`PD_*` 测试接口仅在生产态函数首部早返回关闭，源码全保留。
 - **Recovery 与切槽已废止**：`ACTION_RECOVERY` 返回 `EFI_UNSUPPORTED`，`resetslot` 返回
   `resetslot: retired (single-slot ESP boot)`，工具页原「重设 A/B 槽位」卡片标记「已移除」。
 
@@ -72,13 +79,15 @@
 | `\EFI\TB710FU\MENU.EFI` | 独立中文菜单 + 关机充电 UI（日常改菜单只换此文件） |
 | `\EFI\TB710FU\ANDROID.IMG` | 原厂 ARM64 Image（约 35.6 MiB，从自有设备生产 `boot_a` 提取） |
 | `\EFI\BOOT\BOOTAA64.EFI` | GRUB（`timeout=0` + `timeout_style=hidden`），加载 Arch 内核/initrd/DTB |
-| `\EFI\TB710FU\tb-charger.cpio.gz` 等 | Linux 充电 UI 电量基准相关文件 |
+| `\EFI\TB710FU\battery.cap` | Arch `tb-battery-esp.service` 写入的 QBG 电量/电压真值，作为 UEFI 关机充电 UI 基线 |
+| `\EFI\TB710FU\tb-charger.cpio.gz` 等 | Linux 充电 UI 相关文件 |
 
 ## 目录
 
 ```
 Platform/Lenovo/tb710fuPkg/       包本体（DSC/FDF/DEC、驱动、菜单、字库、触控固件）
-  Applications/Tb710fuMenu/        ESP 外置中文菜单 + SDF 字库 + 关机充电 UI + AndroidHandoff.S
+  Applications/Tb710fuMenu/        ESP 外置中文菜单 + 16 字形粗体 SDF 字库 + 关机 PD 充电 UI
+                                   + Tb710fuAdspPil.c（ADSP PIL/QMP/SMP2P/GLINK PD 链）+ AndroidHandoff.S
   Applications/Tb710fuMenuLauncher/ boot_a 第一级加载器（ESP MENU.EFI / 安卓交棒 / 关机充电判据）
   Drivers/Tb710fuHandoffDxe/       ABL DTB/initrd/KPMF 现场诊断
   Drivers/                         Display / Touch / KeyInput / Battery / Ufs / Cdc
@@ -86,7 +95,7 @@ Platform/Lenovo/tb710fuPkg/       包本体（DSC/FDF/DEC、驱动、菜单、�
   SamePkgBootShim.S/.bin           112B 4 字节拷贝 Shim
   pack_boot_a_esp_android.py       boot_a 单槽第一级引导打包 + AVB 重签
 docs/SINGLE-SLOT-ESP-BOOT.md       单槽 / ESP 全内核 / 关机充电 / 免解锁机制详解
-Scripts/                           构建与字体生成
+Scripts/                           构建、4bpp 中文字库与 16 字形 SDF 字库生成（gen_font_sdf.py）
 ```
 
 上游的 `Android/ksu-module/`、`Drivers/Tb710fuSlotDxe/` 已在本分支删除。

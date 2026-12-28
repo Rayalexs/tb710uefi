@@ -2233,6 +2233,7 @@ UiRenderCharger (
   IN BOOLEAN                   Charging,
   IN BOOLEAN                   ScreenOn,
   IN UINT32                    PowerMw,
+  IN BOOLEAN                   Pd,
   IN BOOLEAN                   AnimateOnly,
   IN UINT32                    PhaseMs
   )
@@ -2246,7 +2247,7 @@ UiRenderCharger (
   INT32   RingT = ScaleS * 30 / 1000;
   INT32   DigitH = ScaleS * 133 / 1000;
   INT32   WattH = ScaleS * 62 / 1000;
-  INT32   RowY = Cy + DigitH * 62 / 100;
+  INT32   RowY = Cy + DigitH * 62 / 100 + WattH / 2;   /* extra gap below SOC digits */
   INT32   Bound = RingR + RingT + 4;
   INT32   X0, Y0, BW, BH;
   CHAR8   Buf[32];
@@ -2321,16 +2322,15 @@ UiRenderCharger (
     ChgAaText (Surface, Buf, Cx, Cy - DigitH / 2, DigitH, CHG_COL_WHITE);
 
     if (Charging) {
-      /* Bolt: +50% size, shifted 1.5 SDF chars further left from the power text */
-      DrawBoltAA (Surface, Cx - 23 * WattH / 8, RowY - WattH / 4, WattH * 3 / 2, MainColor);
+      /* Bolt shifted right by 1 SDF char width (0.75*WattH); no power text.
+       * Show "PD" right of the bolt only for PD fast charge. */
+      DrawBoltAA (Surface, Cx - 17 * WattH / 8, RowY - WattH / 4, WattH * 3 / 2, MainColor);
+      if (Pd) {
+        /* Shift PD left by half a character width (3*WattH/8) */
+        ChgAaText (Surface, "PD", Cx - WattH / 8, RowY, WattH, CHG_COL_SUBTEXT);
+      }
     }
-    if (PowerMw >= 100U) {
-      UINT32  Tenths = (PowerMw + 50U) / 100U;
-      AsciiSPrint (Buf, sizeof (Buf), "%d.%dW", (INT32)(Tenths / 10U), (INT32)(Tenths % 10U));
-      ChgAaText (Surface, Buf, Cx + WattH / 4, RowY, WattH, CHG_COL_SUBTEXT);
-    } else {
-      ChgAaText (Surface, "--W", Cx + WattH / 4, RowY, WattH, CHG_COL_SUBTEXT);
-    }
+    (VOID)PowerMw;
     BlitRect (Surface, Rx, Ry, Rw, Rh);
   }
 
