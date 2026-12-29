@@ -1863,6 +1863,7 @@ UefiMain (
   UINT32               TimeoutMs;
   UINT32               LastSeconds;
   UINT32               BatteryTickMs;
+  UINT64               ChargeStart = 0;
   BOOLEAN              TouchTap;
   INT32                TapX;
   INT32                TapY;
@@ -1955,7 +1956,6 @@ UefiMain (
   if (mBootPath != TbMenuNormal) {
     TimeoutMs = (mBootPath == TbMenuChargeWindow) ? TB_CHARGE_WINDOW_MS : 0;
   }
-  PrintEntry (ChargerPon, MenuRequested, UsbMv, TimeoutMs);
 
   ElapsedMs            = 0U;
   BatteryTickMs        = 0U;
@@ -1969,6 +1969,10 @@ UefiMain (
   mAndroidHandoffRequested = FALSE;
 
   FullRedraw (LastSeconds);
+  if (mBootPath == TbMenuChargeWindow) {
+    ChargeStart = GetPerformanceCounter ();
+  }
+  PrintEntry (ChargerPon, MenuRequested, UsbMv, TimeoutMs);
   ResetInputLatch ();
 
   while (TRUE) {
@@ -2256,12 +2260,18 @@ UefiMain (
     }
 
     gBS->Stall (10000);   // 10 ms
-    ElapsedMs     += 10U;
+    if (mBootPath == TbMenuChargeWindow) {
+      // Include input polling and redraw time in the visible charge window.
+      ElapsedMs = (UINT32)(GetTimeInNanoSecond (GetPerformanceCounter () - ChargeStart) / 1000000U);
+    } else {
+      ElapsedMs += 10U;
+    }
     BatteryTickMs += 10U;
 
     // The USB host may attach after the initial record. Repeat once, with
     // the current path, without using CDC presence to infer boot intent.
-    if (!RepeatedEntry && ChargerPon && (BatteryTickMs >= 1500U)) {
+    if (!RepeatedEntry && ChargerPon &&
+        (((mBootPath == TbMenuChargeWindow) ? ElapsedMs : BatteryTickMs) >= 1500U)) {
       PrintEntry (ChargerPon, MenuRequested, UsbMv, TimeoutMs);
       RepeatedEntry = TRUE;
     }
