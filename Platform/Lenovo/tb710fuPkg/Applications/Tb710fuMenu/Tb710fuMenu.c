@@ -1676,16 +1676,14 @@ PrintEntry (IN BOOLEAN Pon, IN BOOLEAN Once, IN UINT32 Mv, IN UINT32 TimeoutMs)
 STATIC
 VOID
 ChargerFlushFrame (
-  IN UINT32  Percent,
-  IN BOOLEAN Charging,
-  IN BOOLEAN Pd,
-  IN UINT32  PhaseMs
+  IN CONST TB_CHARGE_VIEW *View,
+  IN UINT32               PhaseMs
   )
 {
   UINTN  Pass;
 
   for (Pass = 0; Pass < 3U; Pass++) {
-    UiRenderCharger (&mSurface, Percent, Charging, TRUE, 0U, Pd, FALSE, PhaseMs);
+    UiRenderCharger (&mSurface, View, TRUE, FALSE, PhaseMs);
     MemoryFence ();
     gBS->Stall (20000);
   }
@@ -1721,7 +1719,7 @@ ChargerScreen (
   // Keep the DSI pipeline running. Commit black before extinguishing both
   // strings and paint the current battery frame before restoring light.
   if (On) {
-    ChargerFlushFrame (View->Percent, View->Charging, View->Pd, NowMs);
+    ChargerFlushFrame (View, NowMs);
   } else {
     ChargerFlushBlack ();
   }
@@ -1732,7 +1730,7 @@ ChargerScreen (
   SerialPrint (Line);
   if (On) {
     gBS->Stall (30000);
-    ChargerFlushFrame (View->Percent, View->Charging, View->Pd, NowMs);
+    ChargerFlushFrame (View, NowMs);
   }
 }
 
@@ -1750,6 +1748,7 @@ RunUefiChargerUi (
 
   TB_CHARGE_VIEW View = { .Percent = TB_CHARGE_UNKNOWN };
   UINT32  NowMs = 0;
+  UINT64  Start;
   UINT32  ScreenOnMs = 0;
   BOOLEAN ScreenOn = TRUE;
   BOOLEAN LastPower = FALSE;
@@ -1781,6 +1780,7 @@ RunUefiChargerUi (
   Tb710fuChargerDiagDump ();
   ChargerScreen (TRUE, &View, NowMs);
   Tb710fuPilLog ("CHARGER: UI FIRST FRAME\n");
+  Start = GetPerformanceCounter ();
 
   while (TRUE) {
     TB710FU_KEY_STATE  Keys;
@@ -1789,7 +1789,7 @@ RunUefiChargerUi (
     TB_CHARGE_VIEW     Next;
 
     gBS->Stall (CHG_FRAME_MS * 1000U);
-    NowMs += CHG_FRAME_MS;
+    NowMs = (UINT32)(GetTimeInNanoSecond (GetPerformanceCounter () - Start) / 1000000U);
 
     if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &Keys))) {
       Power = Keys.Power;
@@ -1824,8 +1824,15 @@ RunUefiChargerUi (
       continue;
     }
     TbChargePoll (NowMs, &Next);
+    if ((Next.PowerSource != View.PowerSource) || (Next.PowerTenths != View.PowerTenths)) {
+      CHAR8 Line[80];
+      AsciiSPrint (Line, sizeof (Line), "CHARGER: power=%u tenths=%u\r\n",
+                   (UINT32)Next.PowerSource, Next.PowerTenths);
+      SerialPrint (Line);
+    }
     Dirty = Dirty || (View.Percent != Next.Percent) ||
-            (View.Charging != Next.Charging) || (View.Pd != Next.Pd);
+            (View.Charging != Next.Charging) || (View.Pd != Next.Pd) ||
+            (View.PowerSource != Next.PowerSource) || (View.PowerTenths != Next.PowerTenths);
     View = Next;
     if (View.Unplugged) {
       SerialPrint ("CHARGER: unplugged -> shutdown\r\n");
@@ -1869,11 +1876,11 @@ RunUefiChargerUi (
 
     if (ScreenOn) {
       if (Dirty) {
-        UiRenderCharger (&mSurface, View.Percent, View.Charging, TRUE, 0U, View.Pd, FALSE, NowMs);
+        UiRenderCharger (&mSurface, &View, TRUE, FALSE, NowMs);
         Dirty = FALSE;
       } else if (View.Charging) {
         /* 50ms gloss sweep animation, bounding-box only */
-        UiRenderCharger (&mSurface, View.Percent, View.Charging, TRUE, 0U, View.Pd, TRUE, NowMs);
+        UiRenderCharger (&mSurface, &View, TRUE, TRUE, NowMs);
       }
     }
   }

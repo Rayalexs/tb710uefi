@@ -12,6 +12,9 @@ static TB_CHARGE_STATE gauge;
 static QcomGlink ap, dsp;
 static UINT32 capacity = 700, online = 1, status = 1, adapter = 6;
 static UINT32 seen;
+static UINT32 usb_uv = 5000000, usb_ua = 1500000, batt_uv = 4000000;
+static UINT32 batt_ua = (UINT32)-1000000, present = 1;
+static int drop_current, bad_current, bad_voltage;
 static void reply(void *context, QcomGlinkChannel *ch, const UINT8 *msg, UINT32 n)
 {
     (void)context; (void)ch;
@@ -28,11 +31,22 @@ static void pmic(void *context, QcomGlinkChannel *ch, const UINT8 *msg, UINT32 n
     memcpy(r, q, n);
     r[3] = q[4];
     if (q[2] == 0x30) {
-        assert(q[4] == 4 || q[4] == 0);
-        r[4] = q[4] == 4 ? capacity : status;
+        switch(q[4]){
+        case 4: r[4]=capacity; break;
+        case 0: r[4]=status; break;
+        case 2: r[4]=present; break;
+        case 7: r[4]=batt_uv; break;
+        case 9: r[4]=batt_ua; break;
+        default: assert(0);
+        }
     } else {
-        assert(q[4] == 0 || q[4] == 7);
-        r[4] = q[4] == 0 ? online : adapter;
+        switch(q[4]){
+        case 0: r[4]=online; break;
+        case 7: r[4]=adapter; break;
+        case 1: r[4]=usb_uv; r[5]=bad_voltage; break;
+        case 3: if(drop_current) return; r[4]=usb_ua; r[5]=bad_current; break;
+        default: assert(0);
+        }
     }
     ++seen;
     assert(qcom_glink_send(&dsp, ch, r, sizeof r) == 0);
@@ -73,6 +87,51 @@ int main(void)
     assert(v.Percent==TB_CHARGE_UNKNOWN && !v.Charging && !v.Pd && !v.Unplugged);
     v=tick(1800);
     assert(seen>=4 && v.Percent==7 && v.Charging && v.Pd && !v.Unplugged);
+    assert(v.PowerSource==TbPowerUsb && v.PowerTenths==75);
+    gauge.Pending=TRUE;gauge.Microvolts=5000000;gauge.OfflineCount=3;
+    TbGaugeLinkDown(&gauge);
+    TbGaugeView(&gauge,gauge.Now,&v);
+    assert(!gauge.Pending && !gauge.Microvolts && !gauge.OfflineCount && !gauge.Field);
+    assert(v.PowerSource==TbPowerUnknown && !v.Pd && !v.Charging && !v.Unplugged && v.Percent==7);
+    usb_uv=9000000;usb_ua=2250000;
+    v=tick(1500);
+    assert(v.PowerSource==TbPowerUsb && v.PowerTenths==203);
+    TbGaugeView(&gauge,gauge.PowerAt+2501,&v);
+    assert(v.PowerSource==TbPowerUnknown && !v.PowerTenths);
+    usb_ua=0;
+    v=tick(2000);
+    assert(v.PowerSource==TbPowerBattery && v.PowerTenths==40 && v.Pd);
+    usb_ua=1500000;bad_voltage=1;
+    assert(tick(2500).PowerSource==TbPowerBattery);
+    bad_voltage=0;bad_current=1;
+    assert(tick(2500).PowerSource==TbPowerBattery);
+    bad_current=0;drop_current=1;
+    assert(tick(3000).PowerSource==TbPowerBattery);
+    drop_current=0;usb_ua=0;batt_ua=0xffffffff;
+    assert(tick(2000).PowerSource==TbPowerUnknown);
+    batt_ua=1200000;
+    assert(tick(2000).PowerSource==TbPowerUnknown);
+    batt_ua=0x80000000;
+    assert(tick(2000).PowerSource==TbPowerUnknown);
+    batt_ua=(UINT32)-2450000;
+    v=tick(2000);
+    assert(v.PowerSource==TbPowerBattery && v.PowerTenths==98);
+    present=0;
+    assert(tick(2000).PowerSource==TbPowerUnknown);
+    status=4;present=1;
+    assert(tick(2000).PowerSource==TbPowerUnknown);
+    usb_ua=0xffffffff;assert(tick(2000).PowerSource==TbPowerUnknown);
+    usb_ua=0x7fffffff;assert(tick(2000).PowerSource==TbPowerUnknown);
+    usb_ua=2000000;usb_uv=0xffffffff;
+    assert(tick(2000).PowerSource==TbPowerUnknown);
+    usb_uv=5000000;
+    v=tick(2000);
+    assert(v.PowerSource==TbPowerUsb && v.PowerTenths==100 && v.Full);
+    bad_current=1;assert(tick(2000).PowerSource==TbPowerUnknown);
+    bad_current=0;drop_current=1;
+    v=tick(4000);
+    assert(v.PowerSource==TbPowerUnknown && !v.Unplugged && v.Pd && v.Percent==7);
+    drop_current=0;status=1;
     capacity=749;adapter=1;
     v=tick(1500);
     assert(v.Percent==7 && v.Charging && !v.Pd);
@@ -89,6 +148,7 @@ int main(void)
     online=0;status=2;
     v=tick(3500);
     assert(!v.Unplugged && !v.Pd && !v.Charging);
+    assert(v.PowerSource==TbPowerUnknown && !v.PowerTenths);
     online=1;
     assert(!tick(1500).Unplugged);
     online=0;
@@ -110,5 +170,5 @@ int main(void)
     assert(!gauge.Pending && !gauge.HaveCapacity);
     gauge.Pending=TRUE;gauge.Now=2200;
     assert(TbGaugeRequest(&gauge,q) && !gauge.Pending && q[2]==0x30 && q[4]==0);
-    printf("PASS %u simulated GLINK replies, 7%% gauge, round-off, PD, unplug, stale data\n",seen);
+    printf("PASS %u simulated GLINK replies, 7%% gauge, PD, USB and battery power, unplug, stale data\n",seen);
 }

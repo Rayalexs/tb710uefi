@@ -66,7 +66,10 @@
   详见 `docs/SINGLE-SLOT-ESP-BOOT.md` §8。
 - **关机 PD 快充**沿用 ADSP 协商。充电页面通过 `PMIC_RTR_ADSP_APPS` 读取容量、
   电池状态、USB 在线状态和适配器类型。PD 标记表示在线且类型为 PD、PD_DRP 或 PD_PPS，
-  不代表某个功率值。拔线关机要求先确认在线，随后至少三次有效离线报告且持续四秒。
+  不代表某个功率值。优先将 USB 实时电压和电流换算为输入功率。若没有可用输入读数，
+  仅在电池存在且确认充电时显示带「电池」标签的净充电功率。数据缺失或过期时显示
+  `-- W`。普通充电 15 秒、充满后 5 秒自动熄灭双路背光，短按电源唤醒。
+  拔线关机要求先确认在线，随后至少三次有效离线报告且持续四秒。
   详见 [单槽引导说明](docs/SINGLE-SLOT-ESP-BOOT.md#5-引导阶段关机-pd-快充纯-uefi无-linuxinitramfs)。
 - **Recovery 与切槽已废止**：`ACTION_RECOVERY` 返回 `EFI_UNSUPPORTED`，`resetslot` 返回
   `resetslot: retired (single-slot ESP boot)`，工具页原「重设 A/B 槽位」卡片标记「已移除」。

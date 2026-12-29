@@ -2229,17 +2229,18 @@ STATIC INT32    mChargerStaticBH = 0;
 VOID
 UiRenderCharger (
   IN CONST TB710FU_UI_SURFACE  *Surface,
-  IN UINT32                    Percent,
-  IN BOOLEAN                   Charging,
+  IN CONST TB_CHARGE_VIEW      *View,
   IN BOOLEAN                   ScreenOn,
-  IN UINT32                    PowerMw,
-  IN BOOLEAN                   Pd,
   IN BOOLEAN                   AnimateOnly,
   IN UINT32                    PhaseMs
   )
 {
   INT32   W = (INT32)Surface->Width;
   INT32   H = (INT32)Surface->Height;
+  UINT32  Percent = View->Percent;
+  BOOLEAN Charging = View->Charging;
+  BOOLEAN Pd = View->Pd;
+  CHAR16  Power[24];
   INT32   ScaleS = ((W < H) ? W : H) * 35 / 100;   /* UI_SCALE = 0.35 */
   INT32   Cx = W / 2;
   INT32   Cy = H / 2 - H * 35 / 1000;              /* -0.035*0.35*H */
@@ -2247,7 +2248,7 @@ UiRenderCharger (
   INT32   RingT = ScaleS * 30 / 1000;
   INT32   DigitH = ScaleS * 133 / 1000;
   INT32   WattH = ScaleS * 62 / 1000;
-  INT32   RowY = Cy + DigitH * 62 / 100 + WattH / 2;   /* extra gap below SOC digits */
+  INT32   RowY = Cy - DigitH / 5;
   INT32   Bound = RingR + RingT + 4;
   INT32   X0, Y0, BW, BH;
   CHAR8   Buf[32];
@@ -2321,18 +2322,29 @@ UiRenderCharger (
 
     if (Known) {
       AsciiSPrint (Buf, sizeof (Buf), "%d", (INT32)Pct);
-      ChgAaText (Surface, Buf, Cx, Cy - DigitH / 2, DigitH, CHG_COL_WHITE);
+      ChgAaText (Surface, Buf, Cx, Cy - DigitH * 13 / 10, DigitH, CHG_COL_WHITE);
     } else {
       // An unavailable gauge is neither a flat pack nor an estimate from VBAT.
-      DrawTextCentered (Surface, L"--", Cx, Cy - DigitH / 4, CHG_COL_SUBTEXT, FONT_TITLE);
+      DrawTextCentered (Surface, L"--", Cx, Cy - DigitH, CHG_COL_SUBTEXT, FONT_TITLE);
     }
     if (Charging) {
-      DrawBoltAA (Surface, Pd ? Cx - WattH : Cx, RowY - WattH / 4, WattH * 3 / 2, MainColor);
+      DrawBoltAA (Surface, Pd ? Cx - WattH * 5 / 4 : Cx, RowY + WattH / 3, WattH * 3 / 2, MainColor);
     }
     if (Pd) {
       DrawTextCentered (Surface, L"PD", Charging ? Cx + WattH / 2 : Cx, RowY, CHG_COL_WHITE, FONT_TITLE);
     }
-    (VOID)PowerMw;
+    Str16Clear (Power);
+    if (View->PowerSource == TbPowerUnknown) {
+      Str16Append (Power, 24, L"-- W");
+    } else {
+      // Input and net battery power describe different points in the circuit.
+      Str16Append (Power, 24, View->PowerSource == TbPowerUsb ? L"USB " : L"电池 ");
+      Str16AppendU32 (Power, 24, View->PowerTenths / 10U);
+      Str16Append (Power, 24, L".");
+      Str16AppendU32 (Power, 24, View->PowerTenths % 10U);
+      Str16Append (Power, 24, L" W");
+    }
+    DrawTextCentered (Surface, Power, Cx, RowY + WattH * 21 / 10, CHG_COL_SUBTEXT, FONT_BODY);
     BlitRect (Surface, Rx, Ry, Rw, Rh);
   }
 

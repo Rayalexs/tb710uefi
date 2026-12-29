@@ -2372,6 +2372,7 @@ TbChargePoll (UINT32 Now, TB_CHARGE_VIEW *View)
 {
   UINT32 Request[6];
   if ((mBatteryChannel == NULL) || mGlink.broken) {
+    TbGaugeLinkDown (&mGauge);
     TbGaugeView (&mGauge, Now, View);
     return;
   }
@@ -2391,9 +2392,9 @@ TbChargePoll (UINT32 Now, TB_CHARGE_VIEW *View)
       }
     }
     qcom_glink_poll (&mGlink);
-  } else {
-    mGauge.Pending = FALSE;
-    mGauge.OfflineCount = 0;
+  }
+  if (!mBatteryChannel->up || mGlink.broken) {
+    TbGaugeLinkDown (&mGauge);
   }
   TbGaugeView (&mGauge, Now, View);
 }
