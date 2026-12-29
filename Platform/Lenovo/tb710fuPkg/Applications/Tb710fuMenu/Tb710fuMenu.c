@@ -89,7 +89,7 @@ typedef enum {
   TbMenuChargeWindow
 } TB_MENU_PATH;
 
-#define TB_CHARGE_WINDOW_MS  8000U
+#define TB_CHARGE_WINDOW_MS  5000U
 #define TB_CHARGE_DIM_MS    15000U
 
 STATIC TB_MENU_PATH                  mBootPath;
