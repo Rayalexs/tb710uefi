@@ -89,10 +89,15 @@ salt `b344ddc1`、rollback `1736035200`、三条 prop）与生产基线一致。
    （CORE `0x0C400000` / CONFIG `0x0C42D000` / OBS `0x0C440000`, stride `0x20`）
    读取 PMK8550 `SDAM_5/6`（PID `0x74`/`0x75`）全窗 `0x40..0xBF` 各 128 B，
    采用周期边界判据：最新 `RESET_TRIGGER(0x06)` 定界，边界后最早 `PON_TRIGGER(0x01)`
-   命中 charger 表（`0x71C2` 等）即判关机充电。
-2. **传递**：判 charger 写 `0x81CE4500 = "CHARGERG"`；`MENU.EFI` 在 `InitGraphics()` 与协议定位后
-   拦截进 `RunUefiChargerUi()`，绝不加载菜单或引导 Linux；判 normal 则清零标志走正常菜单。
-3. **纯 UEFI ADSP/PD 启动链**（`Applications/Tb710fuMenu/Tb710fuAdspPil.c`，生产态无条件执行）：
+   命中 charger 表（`0x71C2` 等）表示可能为关机插电。
+2. **入口**　`0x81CE4500 = "CHARGERG"` 是 PON 历史提示。这里没有经过校验的 ABL 启动意图，
+   带线重启与关机插电可能相同。菜单在开始和结束时分别采样 USB_SNS_V_16，每次丢弃首笔，
+   确认 EOC 清零后再触发同通道的第二笔。两次读数均在 4–22 V 内、退出按键可以读取、
+   8 秒内无人操作才进入充电。ADC 只判断是否可能供电，不用它推断 PD 协议或功率。
+   按键、触摸或串口输入可取消倒计时并直接选择系统。拔线、测量失败或有效的返回菜单请求
+   会使菜单暂停，闲置 15 秒后调暗，首次按键只唤醒。此时不执行配置文件的默认动作，
+   也不调取会追加 `power.cal` 的电池接口。正常开机仍按配置执行。
+3. **纯 UEFI ADSP/PD 启动链**（`Applications/Tb710fuMenu/Tb710fuAdspPil.c`，确认进入充电后执行）
    - RPMH RSC AMC active-only 五票（ARC `lcx/lmx=0x180`, `cx/xo=0x80` + BCM `LP0=0x50050`）；
    - AOSS QMP（`0x0C300000`）`load_state adsp on` + IPCC 门铃；
    - 将 SMEM 设为 UC，在 APSS/ADSP 私有分区准备 SMP2P 出站项 429。
@@ -108,7 +113,9 @@ salt `b344ddc1`、rollback `1736035200`、三条 prop）与生产基线一致。
 5. **电池驱动修复**（`Drivers/Tb710fuBatteryDxe/Tb710fuBatteryDxe.c`）：切通道前清陈旧 EOC、
    二次转换丢弃首次（修双态功率跳变）、去功率粘滞，配合 `PcdAdc5Sid/Base`、`PcdPmicChargerSid`。
 6. **按键与拔电自动关机**：50 ms 轮询，短按电源键熄/亮屏，15 s 无操作自动熄屏，
-   长按电源 2 s 清充电标志并冷复位。先有有效 USB 在线记录，再连续收到至少三次离线报告，
+   按音量键或连续长按电源 2 秒（含熄屏时）会冷复位，避免将已启动或部分初始化的 DSP 交给操作系统。
+   复位若保留了返回请求，菜单会暂停。即使 DDR 已清空，充电前仍有操作菜单的机会。
+   先有有效 USB 在线记录，再连续收到至少三次离线报告，
    且离线时长达到 4 秒，才允许关机。要求最后一条离线报告不超过 1 秒，近期仍在充电时不关机。
    启动期间无回应、协议错误或丢包均不作为拔线证据。
 7. **诊断与回归**。原 GLINK 探针、QRTR 和 UCSI 调试入口保留，默认关闭。
@@ -116,6 +123,9 @@ salt `b344ddc1`、rollback `1736035200`、三条 prop）与生产基线一致。
    可用主机 Clang 编译 `Scripts/test_charge.c`、`Tb710fuCharge.c`、`QcomGlink.c`，
    头文件路径包括菜单目录、`MdePkg/Include` 和 `MdePkg/Include/X64`。
    测试使用内存中的两端 GLINK，覆盖 7% 电量、超时、断线抖动和 PD 切换。
+   `Scripts/test_charge_adc.c` 使用同一套 Mu 头文件，另加 `tb710fuPkg/Include`，覆盖通道串读、
+   EOC 时序、错误和超时。`ENTRY` 记录中的 `path=0/1/2` 分别表示正常、暂停、充电倒计时。
+   `valid=0` 表示未采样或读数不可用。
 8. **与安卓路径的交互**：关机插电后若用户从菜单点安卓，ABL DTB 里可能残留
    `androidboot.mode=charger`，由第 4.1 节的等长中和改为 `normal `，避免进入安卓 charger 黑屏。
 
@@ -128,7 +138,8 @@ salt `b344ddc1`、rollback `1736035200`、三条 prop）与生产基线一致。
 | `0x81CE4200` | `Tb710fuHandoffDxe` 发布的安卓就绪信息（DTB、BaseImage、manifest） |
 | `0x81CE4300` | `Tb710fuMenuLauncher` 运行日志 |
 | `0x81CE4400` | `MENU.EFI` → 第一级 FD 的安卓交棒请求（32 B，含 `"ANDROID"` magic） |
-| `0x81CE4500` | `Tb710fuMenuLauncher` → `MENU.EFI` 的关机充电标志（`"CHARGERG"`） |
+| `0x81CE4500` | `Tb710fuMenuLauncher` → `MENU.EFI` 的关机充电提示（`"CHARGERG"`） |
+| `0x81CE4508` | 仅保存在预留 RAM 中的一次性返回菜单请求及反码（16 B） |
 | `0x90000000` | ESP `ANDROID.IMG` 加载地址（36 MiB 上限） |
 | `0xA7100000` | UEFI FD 基址（3 MiB） |
 

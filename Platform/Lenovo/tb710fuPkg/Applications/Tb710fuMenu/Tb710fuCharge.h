@@ -40,6 +40,7 @@ typedef struct {
 BOOLEAN TbGaugeRequest (TB_CHARGE_STATE *State, UINT32 Request[6]);
 VOID TbGaugeReply (TB_CHARGE_STATE *State, CONST UINT8 *Data, UINT32 Length);
 VOID TbGaugeView (CONST TB_CHARGE_STATE *State, UINT32 Now, TB_CHARGE_VIEW *View);
+UINT32 TbChargeUsbMv (VOID);
 VOID TbChargeStart (VOID);
 VOID TbChargePoll (UINT32 Now, TB_CHARGE_VIEW *View);
 

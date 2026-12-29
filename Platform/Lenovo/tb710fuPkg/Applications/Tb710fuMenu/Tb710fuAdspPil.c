@@ -26,6 +26,7 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include "Library/Tb710fuPmicLib.h"
+#include "Library/Tb710fuAdc5.h"
 #include "Protocol/Tb710fuBattery.h"
 #include <Guid/FileInfo.h>
 #include <Protocol/SimpleFileSystem.h>
@@ -2504,12 +2505,6 @@ TbEspDeleteFlag (
 /* PM8550B ADC5 Gen3 raw channel read (mirrors Tb710fuBatteryDxe.c) for
  * charging power calibration from ESP-loaded MENU.EFI (no FD reflash).
  * PcdAdc5Sid=0 (PMK8550 SDAM @0x9000), PcdPmicChargerSid=7 (PM8550B). */
-#define TB_ADC5_HS          0x45U
-#define TB_ADC5_STATUS1     0x46U
-#define TB_ADC5_DATA0       0x5CU
-#define TB_ADC5_EOC_CLR     0x4BU
-#define TB_ADC5_SID_REG     0x4FU
-#define TB_ADC5_CONV_REQ    0xE5U
 #define TB_ADC5_IIN_SMB     0x19U
 #define TB_ADC5_USB_SNS_V16 0x11U
 #define TB_ADC5_SMB_ICHG    0x1BU
@@ -2527,58 +2522,20 @@ TbChgAdcRead (
   OUT UINT16  *Code
   )
 {
-  UINT8   Config[7];
-  UINT8   Value;
-  UINTN   Poll;
-  UINTN   Index;
-  UINT16  Base = 0x9000U;
-  UINT8   SdamSid = 0U;
-  UINT8   TargetSid = 7U;
-  EFI_STATUS Status;
+  // Keep the lab diagnostics on their original single pass and SDAM.
+  return Adc5ReadChannelAt (0U, 0x9000U, 7U, Channel, FALSE, Code);
+}
 
-  for (Poll = 0; Poll < 150U; Poll++) {
-    if (!EFI_ERROR (Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + TB_ADC5_HS), &Value)) &&
-        (Value == 0x01U)) {
-      break;
-    }
-    MicroSecondDelay (100U);
+UINT32
+TbChargeUsbMv (VOID)
+{
+  UINT16 Raw;
+  if (EFI_ERROR (Tb710fuPmicInitialize ()) ||
+      EFI_ERROR (Adc5ReadChannel (ADC5_USB_SNS_V_16, TRUE, &Raw)) ||
+      (Raw > 0x70E4U)) {
+    return MAX_UINT32;
   }
-  if (Poll == 150U) {
-    return EFI_TIMEOUT;
-  }
-  for (Index = 0; Index < 7U; Index++) {
-    Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + TB_ADC5_SID_REG + Index), &Config[Index]);
-    if (EFI_ERROR (Status)) {
-      return Status;
-    }
-  }
-  Config[0] = TargetSid & 0x0FU;
-  Config[1] = 0x80U;
-  Config[2] = 0x01U;
-  Config[5] = Channel;
-  if ((Config[3] & 0x30U) == 0U) {
-    Config[3] |= 0x08U;
-  }
-  Config[4] |= 0x80U;
-  Config[6] &= 0x0FU;
-  Tb710fuPmicWrite16 (SdamSid, (UINT16)(Base + TB_ADC5_SID_REG), (UINT16)(Config[0] | (Config[1] << 8U)));
-  Tb710fuPmicWrite16 (SdamSid, (UINT16)(Base + TB_ADC5_SID_REG + 2U), (UINT16)(Config[2] | (Config[3] << 8U)));
-  Tb710fuPmicWrite16 (SdamSid, (UINT16)(Base + TB_ADC5_SID_REG + 4U), (UINT16)(Config[4] | (Config[5] << 8U)));
-  Tb710fuPmicWrite8  (SdamSid, (UINT16)(Base + TB_ADC5_SID_REG + 6U), Config[6]);
-  Tb710fuPmicWrite8  (SdamSid, (UINT16)(Base + TB_ADC5_CONV_REQ), 0x01U);
-  for (Poll = 0; Poll < 500U; Poll++) {
-    if (!EFI_ERROR (Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + TB_ADC5_STATUS1), &Value)) &&
-        ((Value & 0x01U) != 0U)) {
-      break;
-    }
-    MicroSecondDelay (1000U);
-  }
-  if (Poll == 500U) {
-    return EFI_TIMEOUT;
-  }
-  Status = Tb710fuPmicRead16 (SdamSid, (UINT16)(Base + TB_ADC5_DATA0), Code);
-  Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + TB_ADC5_EOC_CLR), 0x01U);
-  return Status;
+  return AdcCodeToMicrovolts (Raw) * 16U / 1000U;
 }
 
 VOID
@@ -2662,7 +2619,8 @@ Tb710fuDiagAutoExit (
 
 /* Calibrated from TB710FU live CAL vs Arch telemetry (§781cz):
  *   ADC5_IIN_SMB(0x19) * 4100/1280 gives true USB input current (~4.83A @ 9V PD).
- *   ADC5_USB_SNS_V16(0x11) is unusable in UEFI (aliases 0x1B, reads ~15V at 9V PD).
+ *   A single USB_SNS_V16(0x11) conversion can alias 0x1B (~15V at 9V PD).
+ *   Only the entry gate uses settled readings, never to infer PD power.
  *   USB PD voltage is 9.0V nominal; charger efficiency ~0.88 => 4.83A*9V*0.88=38.3W.
  *   ADC5_SMB_ICHG(0x1B) * 4100/640 gives battery charge current (~6.0A). */
 UINT32

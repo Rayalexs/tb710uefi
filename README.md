@@ -51,7 +51,7 @@
 上电 → XBL → ABL 加载 boot_a（Android boot v4 / AVB testkey 链）
   → BaseImage BL → 112B SamePkgBootShim（4 字节拷贝 3MiB FD 到 0xA7100000）
   → 第一级 FD: Tb710fuMenuLauncher（BDS PcdBootManagerMenuFile 自动执行）
-      ├─ SDAM_5/6 PON 判关机充电 → 0x81CE4500 标志 → ESP MENU.EFI 充电 UI
+      ├─ SDAM_5/6 提示关机插电 → ESP 菜单复核供电 → 8 秒无人操作且供电仍在 → 充电 UI
       │    └─ RPMH → AOSS QMP → SMEM/SMP2P → QSEE PAS → GLINK
       │       → ADSP 负责 Type-C/PD 协商，菜单只读电量计和 USB 属性
       ├─ 加载 \EFI\TB710FU\MENU.EFI（3s 中文菜单）
