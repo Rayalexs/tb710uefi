@@ -29,6 +29,7 @@
 #include <Library/UefiLib.h>
 
 #include <Protocol/GraphicsOutput.h>
+#include <Protocol/LoadedImage.h>
 #include <Protocol/SerialIo.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Library/DevicePathLib.h>
@@ -45,6 +46,7 @@
 
 #include "Tb710fuCharge.h"
 #include "Tb710fuChargerBacklight.h"
+#include "Tb710fuMenuReturn.h"
 
 /* Path A: ADSP PIL bring-up (Tb710fuAdspPil.c) */
 BOOLEAN    Tb710fuForceChargerOnce (VOID);
@@ -1619,7 +1621,20 @@ UpdateSelectionVisual (
 
 // A DSP started by the charger must never be inherited by an OS. Consume a
 // one-shot request in reserved UEFI_Log RAM on a reset that preserves DDR.
-// If DDR is lost, the ordinary interactive window still precedes the DSP.
+// The optional record on the menu's own volume survives a cold DSP reset.
+STATIC EFI_HANDLE mBootVolume;
+
+STATIC
+EFI_HANDLE
+Tb710fuBootVolume (VOID)
+{
+  EFI_LOADED_IMAGE_PROTOCOL *Self;
+  if (EFI_ERROR (gBS->HandleProtocol (gImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Self))) {
+    return NULL;
+  }
+  return Self->DeviceHandle;
+}
+
 #define TB_MENU_ONCE  ((volatile UINT64 *)(UINTN)(TB_CHARGER_MODE_ADDR + 8U))
 #define TB_MENU_ONCE_MAGIC  0x54424D454E553031ULL
 
@@ -1795,10 +1810,16 @@ RunUefiChargerUi (
       TB_MENU_ONCE[1] = ~TB_MENU_ONCE_MAGIC;
       TB_MENU_ONCE[0] = TB_MENU_ONCE_MAGIC;
       MemoryFence ();
+      if (TbMenuReturn (mBootVolume, TRUE)) {
+        SerialPrint ("CHARGER: return armed=1\r\n");
+      } else {
+        SerialPrint ("CHARGER: return armed=0\r\n");
+      }
       SerialPrint ("CHARGER: reset DSP before picker\r\n");
       MenuPsciColdReset ();
       // A refused reset must not fall through or repeat while held.
       ConsumeMenuRequest ();
+      TbMenuReturn (mBootVolume, FALSE);
       ResetFailed = TRUE;
       continue;
     }
@@ -1911,7 +1932,13 @@ UefiMain (
   // ABL boot intent, so never turn a charge candidate into an OS timeout.
   ChargerPon = ((volatile UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] == TB_CHARGER_MODE_MAGIC ||
                Tb710fuForceChargerOnce ();
+  mBootVolume = Tb710fuBootVolume ();
   MenuRequested = ConsumeMenuRequest ();
+  // Always consume both copies, including resets that retain DDR.
+  if (TbMenuReturn (mBootVolume, FALSE)) {
+    MenuRequested = TRUE;
+    SerialPrint ("ENTRY: return hold=1\r\n");
+  }
   ((volatile UINT64 *)(UINTN)TB_CHARGER_MODE_ADDR)[0] = 0;
   mBootPath = MenuRequested ? TbMenuHold : TbMenuNormal;
   if (ChargerPon && !MenuRequested) {

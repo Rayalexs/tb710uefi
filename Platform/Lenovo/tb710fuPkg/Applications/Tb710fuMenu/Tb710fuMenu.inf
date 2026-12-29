@@ -50,6 +50,7 @@
 
 [Protocols]
   gEfiGraphicsOutputProtocolGuid    ## CONSUMES
+  gEfiLoadedImageProtocolGuid      ## CONSUMES
   gEfiSerialIoProtocolGuid          ## CONSUMES
   gEfiSimpleFileSystemProtocolGuid  ## CONSUMES
   gTb710fuKeyProtocolGuid           ## CONSUMES

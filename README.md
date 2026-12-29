@@ -76,6 +76,7 @@
 | ESP 路径 | 用途 |
 |---|---|
 | `\EFI\TB710FU\MENU.EFI` | 独立中文菜单 + 关机充电 UI（日常改菜单只换此文件） |
+| `\EFI\TB710FU\STATE\MENU.RTN` | 可选，4096 字节。按键退出充电时请求下次冷启动暂停在菜单 |
 | `\EFI\TB710FU\ANDROID.IMG` | 原厂 ARM64 Image（约 35.6 MiB，从自有设备生产 `boot_a` 提取） |
 | `\EFI\BOOT\BOOTAA64.EFI` | GRUB（`timeout=0` + `timeout_style=hidden`），加载 Arch 内核/initrd/DTB |
 | `\EFI\TB710FU\battery.cap` | 旧版 Arch 辅助文件，新版 UEFI 充电页面无需读取或写入 |
@@ -134,6 +135,21 @@ sha256sum /dev/disk/by-partlabel/boot_a
 cp MENU.EFI /boot/efi/EFI/TB710FU/MENU.EFI
 cp ANDROID.IMG /boot/efi/EFI/TB710FU/ANDROID.IMG
 ```
+
+关机充电启动过 ADSP 后，按音量键或长按电源 2 秒会冷复位。部分机器会清空内存中的返回请求。若需跨冷复位保留请求，可在已挂载的目标 ESP 上一次性预置以下文件。先备份 ESP，写入期间保持供电。
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+state = Path("/boot/efi/EFI/TB710FU/STATE")
+state.mkdir(exist_ok=True)
+with (state / "MENU.RTN").open("xb") as f:
+    f.write(b"TBMENU00" + bytes(4080) + b"TBMENU00")
+PY
+sync
+```
+
+仅检查加载本菜单的卷。正常启动只读，文件缺失时沿用内存方式，不会自动创建。按键退出充电时将首尾标记改为 `TBMENU01`，下次启动恢复 `TBMENU00` 并暂停自动启动。若记录损坏或清除失败，菜单保持手动选择。标志不能指定或启动系统。修改 FAT 文件时断电可能损坏文件系统。
 
 `pack_boot_a_esp_android.py` 的外部输入可用环境变量覆盖：
 `TB710FU_ROOT` / `TB710FU_LIVE_BOOT_A` / `TB710FU_PACKER` / `TB710FU_AVBTOOL` / `TB710FU_AVB_KEY`。
