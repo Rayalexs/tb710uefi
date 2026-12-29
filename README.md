@@ -20,7 +20,7 @@
 | 切槽代码 | `Tb710fuSlotDxe`、`Tb710fuSlotSetActive()`、`resetslot` 菜单/串口、UFS `SetBootLun` | **全部删除**；`Tb710fuBootSlotLib` 只保留只读查询与 misc BCB 写入 |
 | `boot_a` | 安卓内核在 `boot_a`，UEFI FD 在 `boot_b` | **只放第一级引导**（4 KiB 占位 + 112 B Shim + 3 MiB FD，gzip 15.2→1.23 MiB，AVB 基线不变） |
 | 内核/菜单 | 各自随 `boot_a`/`boot_b` 刷写 | **全部放 ESP**：`ANDROID.IMG`、`MENU.EFI`、GRUB、Arch 内核/initrd/DTB；改菜单只换 ESP 文件 |
-| 关机充电 | 依赖 ABL / 安卓 charger | **第一级引导接管**：SDAM PON 判据 + ADSP 自主 PD 协商，纯 UEFI 35–38 W 快充 |
+| 关机充电 | 依赖 ABL / 安卓 charger | 第一级引导按 SDAM PON 判断，ADSP 自主协商 PD，UEFI 通过 PMIC GLINK 读取电量和 USB 状态 |
 | Bootloader | 需解锁或改 vbmeta | **全程上锁免解锁**：沿用 testkey AVB 链重签 `boot_a` |
 
 **改动原因**：本机硬前提只能从 A 槽启动，上游双槽机制在 A 槽写 UEFI 后选安卓切到 B 槽会直接黑屏；
@@ -34,10 +34,10 @@
 | ESP 外置菜单 `MENU.EFI`（3 s 倒计时中文菜单，SDF 抗锯齿中文字库） | ✅ **实机验证**：日常更新只需替换 `\EFI\TB710FU\MENU.EFI` |
 | 原厂安卓从 ESP 直接交棒（`\EFI\TB710FU\ANDROID.IMG` → `0x90000000`） | ✅ **实机验证**：ADB 在线；位置无关 ARM64 Image，不切槽、不重启、不碰 GPT |
 | Linux 从 ESP GRUB 启动（`\EFI\BOOT\BOOTAA64.EFI` → Arch 内核/initrd/DTB） | ✅ **实机验证**：GRUB `timeout=0` 隐藏菜单，默认 3 s 超时进 Arch |
-| 纯 UEFI 关机 PD 快充（SDAM_5/6 PON 判据 + ADSP PIL/QMP/SMP2P/GLINK 自主 PD 协商） | ✅ **实机验证**：无需 Linux/initramfs，外接表实测 **35–38 W**；粗体电量数字限幅缓升 80% + 闪电与粗体 `PD`；长按电源 2 s 回菜单、VBAT 门控拔电 4 s 自动关机；交棒安卓时等长中和 `androidboot.mode=charger` |
+| 纯 UEFI 关机 PD 快充 | 原版 `MENU.EFI` `f4e8f6b0…` 外接表测得 35–38 W。新版显示逻辑已通过模拟测试，功率和拔线行为待实机复测 |
 | 免解锁 AVB testkey 链（锁 BL 更新 `boot_a`） | ✅ **实机验证**：`unlocked:no` / `flash.locked=1` / `verifiedbootstate=green` |
 | 显示（复用 ABL 扫描输出发布 GOP，3200×2000 / 32bpp，静默启动） | ✅ **实机验证** |
-| 电池（PMK8550 `SID 0` + PM8550B `SID 7`；ADC5 EOC 清除 + 二次转换丢弃首次） | ✅ **实机验证**：电量基线取 ESP `battery.cap`；UEFI 阶段无真实功率/PD 电压遥测源，故不显示假功率 |
+| 电池 | 保留 ADC5 驱动供菜单使用。关机充电页面读取实时电量计，暂时无有效读数时显示 `--` |
 | 触控（NT36532 轮询，TLMM GPIO Bit-Bang SPI4 + 内置 FV 固件兜底） | ✅ 内置 `novatek_nt36532_fw.bin` |
 | 面板电源 / 背光（i2c6：AW37504 + SY7758 探测） | ✅ **实机验证** |
 | 按键（SPMI 采样 + SimpleTextIn/InputEx） | ✅ **实机验证** |
@@ -51,9 +51,9 @@
 上电 → XBL → ABL 加载 boot_a（Android boot v4 / AVB testkey 链）
   → BaseImage BL → 112B SamePkgBootShim（4 字节拷贝 3MiB FD 到 0xA7100000）
   → 第一级 FD: Tb710fuMenuLauncher（BDS PcdBootManagerMenuFile 自动执行）
-      ├─ SDAM_5/6 PON 判关机充电 → 0x81CE4500 标志 → ESP MENU.EFI 充电 UI
-      │    └─ Tb710fuAdspPil.c: RPMH 五票 → AOSS QMP → QSEE PAS → SMEM/SMP2P → GLINK INTENT_REUSE
-      │       → ADSP 自主拉起 charger_pd 完成 Type-C/PD 协商（35–38W，无 Linux/initramfs）
+      ├─ SDAM_5/6 提示关机插电 → ESP 菜单复核供电 → 5 秒无人操作且供电仍在 → 充电 UI
+      │    └─ RPMH → AOSS QMP → SMEM/SMP2P → QSEE PAS → GLINK
+      │       → ADSP 负责 Type-C/PD 协商，菜单只读电量计和 USB 属性
       ├─ 加载 \EFI\TB710FU\MENU.EFI（3s 中文菜单）
       │    ├─ Linux → \EFI\BOOT\BOOTAA64.EFI (GRUB) → Arch 内核/initrd/DTB (ESP)
       │    └─ Android → \EFI\TB710FU\ANDROID.IMG → 0x90000000 → 写 0x81CE4400 请求 → 返回第一级 FD
@@ -64,11 +64,13 @@
   `pack_boot_a_esp_android.py` 继承设备 AVB 基线（`SHA256_RSA4096`、salt `b344ddc1…`、
   rollback `1736035200`、三条 prop）用同一 testkey 重签 `boot_a`，锁着的 ABL 验签通过。
   详见 `docs/SINGLE-SLOT-ESP-BOOT.md` §8。
-- **关机 PD 快充要点**：电量基线取 ESP `\EFI\TB710FU\battery.cap`；`VBAT > BaseMv + 60mV`
-  且连续 3 次 500 ms 采样确认充电，按 `0.03%/mV` 限幅缓升至 80% 上限；不显示假功率数字，
-  仅在 `VBAT >= BaseMv + 90mV` 推断为 PD 快充时于闪电右侧显示粗体 `PD`；
-  UEFI 阶段 SID7 充电器寄存器全不可读、ADC5 VBUS 通道恒 0、ADSP QRTR 无回应，
-  因此不存在真实功率/PD 电压遥测源；`PD_*` 测试接口仅在生产态函数首部早返回关闭，源码全保留。
+- **关机 PD 快充**沿用 ADSP 协商。充电页面通过 `PMIC_RTR_ADSP_APPS` 读取容量、
+  电池状态、USB 在线状态和适配器类型。PD 标记表示在线且类型为 PD、PD_DRP 或 PD_PPS，
+  不代表某个功率值。优先将 USB 实时电压和电流换算为输入功率。若没有可用输入读数，
+  仅在电池存在且确认充电时显示带「电池」标签的净充电功率。数据缺失或过期时显示
+  `-- W`。普通充电 15 秒、充满后 5 秒自动熄灭双路背光，短按电源唤醒。
+  拔线关机要求先确认在线，随后至少三次有效离线报告且持续四秒。
+  详见 [单槽引导说明](docs/SINGLE-SLOT-ESP-BOOT.md#5-引导阶段关机-pd-快充纯-uefi无-linuxinitramfs)。
 - **Recovery 与切槽已废止**：`ACTION_RECOVERY` 返回 `EFI_UNSUPPORTED`，`resetslot` 返回
   `resetslot: retired (single-slot ESP boot)`，工具页原「重设 A/B 槽位」卡片标记「已移除」。
 
@@ -77,9 +79,10 @@
 | ESP 路径 | 用途 |
 |---|---|
 | `\EFI\TB710FU\MENU.EFI` | 独立中文菜单 + 关机充电 UI（日常改菜单只换此文件） |
+| `\EFI\TB710FU\STATE\MENU.RTN` | 可选，4096 字节。按键退出充电时请求下次冷启动暂停在菜单 |
 | `\EFI\TB710FU\ANDROID.IMG` | 原厂 ARM64 Image（约 35.6 MiB，从自有设备生产 `boot_a` 提取） |
 | `\EFI\BOOT\BOOTAA64.EFI` | GRUB（`timeout=0` + `timeout_style=hidden`），加载 Arch 内核/initrd/DTB |
-| `\EFI\TB710FU\battery.cap` | Arch `tb-battery-esp.service` 写入的 QBG 电量/电压真值，作为 UEFI 关机充电 UI 基线 |
+| `\EFI\TB710FU\battery.cap` | 旧版 Arch 辅助文件，新版 UEFI 充电页面无需读取或写入 |
 | `\EFI\TB710FU\tb-charger.cpio.gz` 等 | Linux 充电 UI 相关文件 |
 
 ## 目录
@@ -135,6 +138,21 @@ sha256sum /dev/disk/by-partlabel/boot_a
 cp MENU.EFI /boot/efi/EFI/TB710FU/MENU.EFI
 cp ANDROID.IMG /boot/efi/EFI/TB710FU/ANDROID.IMG
 ```
+
+关机充电启动过 ADSP 后，按音量键或长按电源 2 秒会冷复位。部分机器会清空内存中的返回请求。若需跨冷复位保留请求，可在已挂载的目标 ESP 上一次性预置以下文件。先备份 ESP，写入期间保持供电。
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+state = Path("/boot/efi/EFI/TB710FU/STATE")
+state.mkdir(exist_ok=True)
+with (state / "MENU.RTN").open("xb") as f:
+    f.write(b"TBMENU00" + bytes(4080) + b"TBMENU00")
+PY
+sync
+```
+
+仅检查加载本菜单的卷。正常启动只读，文件缺失时沿用内存方式，不会自动创建。按键退出充电时将首尾标记改为 `TBMENU01`，下次启动恢复 `TBMENU00` 并暂停自动启动。若记录损坏或清除失败，菜单保持手动选择。标志不能指定或启动系统。修改 FAT 文件时断电可能损坏文件系统。
 
 `pack_boot_a_esp_android.py` 的外部输入可用环境变量覆盖：
 `TB710FU_ROOT` / `TB710FU_LIVE_BOOT_A` / `TB710FU_PACKER` / `TB710FU_AVBTOOL` / `TB710FU_AVB_KEY`。

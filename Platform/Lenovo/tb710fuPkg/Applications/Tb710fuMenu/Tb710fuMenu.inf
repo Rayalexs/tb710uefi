@@ -19,6 +19,9 @@
   Tb710fuMenuConfig.c
   Tb710fuMenuUi.c
   Tb710fuAdspPil.c
+  QcomSmem.c
+  QcomGlink.c
+  Tb710fuCharge.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -37,6 +40,7 @@
   PcdLib
   PrintLib
   Tb710fuBootSlotLib
+  Tb710fuI2cLib
   TimerLib
   Tb710fuPmicLib
   UefiApplicationEntryPoint
@@ -46,6 +50,7 @@
 
 [Protocols]
   gEfiGraphicsOutputProtocolGuid    ## CONSUMES
+  gEfiLoadedImageProtocolGuid      ## CONSUMES
   gEfiSerialIoProtocolGuid          ## CONSUMES
   gEfiSimpleFileSystemProtocolGuid  ## CONSUMES
   gTb710fuKeyProtocolGuid           ## CONSUMES

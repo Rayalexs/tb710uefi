@@ -26,11 +26,15 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include "Library/Tb710fuPmicLib.h"
+#include "Library/Tb710fuAdc5.h"
 #include "Protocol/Tb710fuBattery.h"
 #include <Guid/FileInfo.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/EFIScm.h>
 #include <Protocol/scm_sip_interface.h>
+#include "Tb710fuCharge.h"
+#include "QcomGlink.h"
+#include "QcomSmem.h"
 
 #define TB_ADSP_PAS_ID        1U
 #define TB_ADSP_DTB_PAS_ID    0x24U
@@ -101,7 +105,7 @@ Tb710fuCachePath2Flags (
   mScmProbe     = FALSE;
   mGlinkProbe   = FALSE;
   mSmp2p        = TRUE;
-  mGlinkOpen    = TRUE;
+  mGlinkOpen    = FALSE;  /* legacy lab probe, not the production gauge */
   mUcsiPd       = FALSE;
   mQmp          = TRUE;
   mDtbAuth      = TRUE;
@@ -1156,7 +1160,6 @@ STATIC UINT16   mPmicLcid = 0U;
 STATIC UINT16   mGlinkNextLcid = 1U;
 STATIC BOOLEAN  mPmicOpen = FALSE;
 STATIC UINT32   mSmp2pOutPhys = 0U;
-STATIC BOOLEAN  mSmemPtableLogged = FALSE;
 
 STATIC
 VOID
@@ -1332,10 +1335,51 @@ TbGlinkRx (
   return EFI_SUCCESS;
 }
 
-/* Allocate/find an item in the APSS(0):ADSP(2) private SMEM partition.
- * Mirrors Linux qcom_smem_alloc_private(): bounded scan of every valid $PRT
- * partition first (existing items return their pointer, like -EEXIST), then
- * allocate in the partition whose hosts are (0,2), preferring it. */
+/* Use the APSS/ADSP private partition only. Never return an undersized
+ * item or allocate a FIFO on behalf of the remote endpoint. */
+#define TB_TCSR_MUTEX3  0x01F43000U
+STATIC QcomSmem mSmem = { (volatile UINT8 *)(UINTN)TB_SMEM_BASE, SIZE_2MB };
+STATIC QcomSmemPartition mPart;
+STATIC QcomGlink mGlink;
+STATIC QcomGlinkChannel *mBatteryChannel;
+STATIC UINT8 mBatteryBuffers[4][560];
+STATIC TB_CHARGE_STATE mGauge;
+
+STATIC
+UINT8 *
+SmemItem (UINT16 Item, UINT32 Size, BOOLEAN Create)
+{
+  UINT32 Offset;
+  UINT32 Actual;
+  if (qcom_smem_partition (&mSmem, 0, 2, &mPart) != QcomSmemOk) {
+    return NULL;
+  }
+  if (Create) {
+    UINTN Try;
+    INTN Rc;
+    for (Try = 0; Try < 1000; Try++) {
+      MmioWrite32 (TB_TCSR_MUTEX3, 1);
+      if (MmioRead32 (TB_TCSR_MUTEX3) == 1) {
+        break;
+      }
+      MicroSecondDelay (10);
+    }
+    if (Try == 1000) {
+      return NULL;
+    }
+    Rc = qcom_smem_alloc (&mSmem, &mPart, Item, Size);
+    MmioWrite32 (TB_TCSR_MUTEX3, 0);
+    if ((Rc != QcomSmemOk) && (Rc != QcomSmemExists)) {
+      return NULL;
+    }
+  }
+  if ((qcom_smem_find (&mSmem, &mPart, Item, &Offset, &Actual) != QcomSmemOk) ||
+      (Actual < Size) || ((Offset & 3) != 0)) {
+    return NULL;
+  }
+  return (UINT8 *)(UINTN)(TB_SMEM_BASE + Offset);
+}
+
 STATIC
 EFI_STATUS
 TbSmemAllocAdsp (
@@ -1344,134 +1388,8 @@ TbSmemAllocAdsp (
   OUT UINT32  *Phys
   )
 {
-  CONST UINT8 *Base = (CONST UINT8 *)(UINTN)TB_SMEM_BASE;
-  CONST UINT8 *Ptable = Base + 0x200000U - 0x1000U;
-  UINT32       NEntries;
-  UINT32       Pe;
-  UINT32       AlignedSize = (Size + 7U) & ~7U;
-  UINT32       BestPe = 0xFFFFFFFFU;
-  CHAR8        Line[160];
-
-  *Phys = 0U;
-  if ((Ptable[0] != '$') || (Ptable[1] != 'T') ||
-      (Ptable[2] != 'O') || (Ptable[3] != 'C')) {
-    return EFI_NOT_FOUND;
-  }
-  NEntries = *(CONST UINT32 *)(Ptable + 8U);
-  if (NEntries > 16U) {
-    NEntries = 16U;
-  }
-  if (!mSmemPtableLogged) {
-    AsciiSPrint (Line, sizeof (Line), "SMEM PTABLE entries=%u\n", NEntries);
-    TbEspWriteStatus (Line);
-    for (Pe = 0; Pe < NEntries; Pe++) {
-      CONST UINT8 *E = Ptable + 32U + Pe * 48U;
-      UINT32 POff = *(CONST UINT32 *)(E + 0U);
-      UINT32 PSize = *(CONST UINT32 *)(E + 4U);
-      UINT16 H0 = *(CONST UINT16 *)(E + 12U);
-      UINT16 H1 = *(CONST UINT16 *)(E + 14U);
-      /* SMEM region is 2 MiB; PTABLE occupies the last 4 KiB (0x1FF000). */
-      if ((POff == 0U) || (PSize == 0U) ||
-          (POff > 0x1FF000U) || (PSize > 0x1FF000U) ||
-          (POff + PSize > 0x1FF000U)) {
-        continue;
-      }
-      AsciiSPrint (Line, sizeof (Line),
-        "SMEM PART[%u] off=0x%x size=0x%x h0=%u h1=%u\n",
-        Pe, POff, PSize, H0, H1);
-      TbEspWriteStatus (Line);
-    }
-    mSmemPtableLogged = TRUE;
-  }
-
-  /* 1. Look for an existing item in any valid partition. */
-  for (Pe = 0; Pe < NEntries; Pe++) {
-    CONST UINT8 *E = Ptable + 32U + Pe * 48U;
-    UINT32 POff = *(CONST UINT32 *)(E + 0U);
-    UINT32 PSize = *(CONST UINT32 *)(E + 4U);
-    UINT16 H0 = *(CONST UINT16 *)(E + 12U);
-    UINT16 H1 = *(CONST UINT16 *)(E + 14U);
-    UINT8 *Part;
-    UINT32 FreeOff;
-    UINT32 CachedOff;
-    UINT32 Off;
-    UINT32 Iter;
-
-    /* Only the exact APSS(0):ADSP(2) private partition may be touched. */
-    if ((POff < 32U) || (PSize < 64U) || (H0 != 0U) || (H1 != 2U) ||
-        (POff > 0x1FF000U) || (PSize > 0x1FF000U) ||
-        (POff + PSize > 0x1FF000U)) {
-      continue;
-    }
-    Part = (UINT8 *)(Base + POff);
-    if ((Part[0] != '$') || (Part[1] != 'P') ||
-        (Part[2] != 'R') || (Part[3] != 'T')) {
-      continue;
-    }
-    FreeOff = *(CONST UINT32 *)(Part + 12U);
-    CachedOff = *(CONST UINT32 *)(Part + 16U);
-    if ((FreeOff < 32U) || (FreeOff > PSize) ||
-        (CachedOff > PSize) || (FreeOff > CachedOff)) {
-      continue;
-    }
-    Off = 32U;
-    for (Iter = 0; (Iter < 256U) && (Off + 16U <= FreeOff); Iter++) {
-      UINT16 Canary = *(CONST UINT16 *)(Part + Off + 0U);
-      UINT16 It = *(CONST UINT16 *)(Part + Off + 2U);
-      UINT32 Sz = *(CONST UINT32 *)(Part + Off + 4U);
-      UINT16 Pad = *(CONST UINT16 *)(Part + Off + 10U);
-      if (Canary != 0xA5A5U) {
-        break;
-      }
-      if (It == Item) {
-        *Phys = (UINT32)(UINTN)(Part + Off + 16U + Pad);
-        return EFI_SUCCESS;
-      }
-      if ((Sz == 0U) && (Pad == 0U)) {
-        break;
-      }
-      if ((Sz > PSize) || (Pad > Sz) || (Off > PSize - 16U - Pad - Sz)) {
-        break;
-      }
-      Off += 16U + Pad + Sz;
-    }
-    if ((H0 == 0U) && (H1 == 2U)) {
-      BestPe = Pe;
-      break;
-    }
-  }
-
-  if (BestPe == 0xFFFFFFFFU) {
-    return EFI_NOT_FOUND;
-  }
-  {
-    CONST UINT8 *E = Ptable + 32U + BestPe * 48U;
-    UINT32 POff = *(CONST UINT32 *)(E + 0U);
-    UINT32 PSize = *(CONST UINT32 *)(E + 4U);
-    UINT8 *Part = (UINT8 *)(Base + POff);
-    UINT32 FreeOff = *(CONST UINT32 *)(Part + 12U);
-    UINT32 CachedOff = *(CONST UINT32 *)(Part + 16U);
-    UINT32 Off = FreeOff;
-    if ((Off + 16U + AlignedSize > CachedOff) ||
-        (Off + 16U + AlignedSize > PSize)) {
-      return EFI_OUT_OF_RESOURCES;
-    }
-    *(UINT16 *)(Part + Off + 0U) = 0xA5A5U;
-    *(UINT16 *)(Part + Off + 2U) = Item;
-    *(UINT32 *)(Part + Off + 4U) = AlignedSize;
-    *(UINT16 *)(Part + Off + 8U) = (UINT16)(AlignedSize - Size);
-    *(UINT16 *)(Part + Off + 10U) = 0U;
-    *(UINT32 *)(Part + Off + 12U) = 0U;
-    ZeroMem (Part + Off + 16U, AlignedSize);
-    __asm__ volatile ("dmb sy" ::: "memory");
-    *(UINT32 *)(Part + 12U) = Off + 16U + AlignedSize;
-    *Phys = (UINT32)(UINTN)(Part + Off + 16U);
-    AsciiSPrint (Line, sizeof (Line),
-      "SMEM ALLOC item=%u part=%u phys=0x%08x size=%u\n",
-      Item, BestPe, *Phys, Size);
-    TbEspWriteStatus (Line);
-    return EFI_SUCCESS;
-  }
+  *Phys = (UINT32)(UINTN)SmemItem (Item, Size, Item != 480);
+  return *Phys ? EFI_SUCCESS : EFI_NOT_FOUND;
 }
 
 /* AOSS QMP (0x0C300000, 0x400): qcom_aoss.c qmp_open() + qmp_send().
@@ -1630,79 +1548,17 @@ TbSmemFindAdsp (
   OUT UINT32  *Phys
   )
 {
-  CONST UINT8 *Base = (CONST UINT8 *)(UINTN)TB_SMEM_BASE;
-  CONST UINT8 *Ptable = Base + 0x200000U - 0x1000U;
-  UINT32       NEntries;
-  UINT32       Pe;
-
-  *Phys = 0U;
-  if ((Ptable[0] != '$') || (Ptable[1] != 'T') ||
-      (Ptable[2] != 'O') || (Ptable[3] != 'C')) {
-    return EFI_NOT_FOUND;
-  }
-  NEntries = *(CONST UINT32 *)(Ptable + 8U);
-  if (NEntries > 16U) {
-    NEntries = 16U;
-  }
-  for (Pe = 0; Pe < NEntries; Pe++) {
-    CONST UINT8 *E = Ptable + 32U + Pe * 48U;
-    UINT32 POff = *(CONST UINT32 *)(E + 0U);
-    UINT32 PSize = *(CONST UINT32 *)(E + 4U);
-    UINT16 H0 = *(CONST UINT16 *)(E + 12U);
-    UINT16 H1 = *(CONST UINT16 *)(E + 14U);
-    UINT8 *Part;
-    UINT32 FreeOff;
-    UINT32 Off;
-    UINT32 Iter;
-
-    if ((POff < 32U) || (PSize < 64U) || (H0 != 0U) || (H1 != 2U) ||
-        (POff > 0x1FF000U) || (PSize > 0x1FF000U) ||
-        (POff + PSize > 0x1FF000U)) {
-      continue;
-    }
-    Part = (UINT8 *)(Base + POff);
-    if ((Part[0] != '$') || (Part[1] != 'P') ||
-        (Part[2] != 'R') || (Part[3] != 'T')) {
-      continue;
-    }
-    FreeOff = *(CONST UINT32 *)(Part + 12U);
-    if ((FreeOff < 32U) || (FreeOff > PSize)) {
-      continue;
-    }
-    Off = 32U;
-    for (Iter = 0; (Iter < 256U) && (Off + 16U <= FreeOff); Iter++) {
-      UINT16 Canary = *(CONST UINT16 *)(Part + Off + 0U);
-      UINT16 It = *(CONST UINT16 *)(Part + Off + 2U);
-      UINT32 Sz = *(CONST UINT32 *)(Part + Off + 4U);
-      UINT16 Pad = *(CONST UINT16 *)(Part + Off + 10U);
-      if (Canary != 0xA5A5U) {
-        break;
-      }
-      if (It == Item) {
-        *Phys = (UINT32)(UINTN)(Part + Off + 16U + Pad);
-        return EFI_SUCCESS;
-      }
-      if ((Sz == 0U) && (Pad == 0U)) {
-        break;
-      }
-      if ((Sz > PSize) || (Pad > Sz) || (Off > PSize - 16U - Pad - Sz)) {
-        break;
-      }
-      Off += 16U + Pad + Sz;
-    }
-  }
-  return EFI_NOT_FOUND;
+  *Phys = (UINT32)(UINTN)SmemItem (Item, SMP2P_SIZE, FALSE);
+  return *Phys ? EFI_SUCCESS : EFI_NOT_FOUND;
 }
 
-/* SMP2P outbound (APSS:0 -> ADSP:2) item 429 must be valid BEFORE ADSP is
- * released from reset; ADSP waits for "$SMP" + version + "master-kernel". */
 VOID
 Tb710fuSmp2pInit (
   VOID
   )
 {
   UINT8  *Out;
-  UINT32  S1;
+  EFI_STATUS S1;
   UINT32  InPre = 0U;
   CHAR8   Line[160];
 
@@ -1743,7 +1599,7 @@ Tb710fuSmp2pInit (
   TbEspWriteStatus (Line);
 }
 
-VOID
+BOOLEAN
 Tb710fuSmp2pWait (
   VOID
   )
@@ -1755,7 +1611,7 @@ Tb710fuSmp2pWait (
   CHAR8   Line[160];
 
   if (!mSmp2p) {
-    return;
+    return FALSE;
   }
   TbEspWriteStatus ("=== P2 SMP2P wait ADSP inbound (443) ===\n");
   for (Wait = 0; Wait < 5000U; Wait++) {
@@ -1772,7 +1628,7 @@ Tb710fuSmp2pWait (
         SlaveVal = 0U;
         for (Vi = 0; Vi < VCnt; Vi++) {
           UINT8 *E = In + 20U + Vi * 20U;
-          if (AsciiStrCmp ((CONST CHAR8 *)E, "slave-kernel") == 0) {
+          if (CompareMem (E, "slave-kernel", sizeof ("slave-kernel")) == 0) {
             SlaveVal = *(volatile UINT32 *)(E + 16U);
           }
         }
@@ -1798,6 +1654,7 @@ Tb710fuSmp2pWait (
     TbEspWriteStatus (Line);
   }
   MmioWrite32 (TB_IPCC_SEND_ID, TB_IPCC_SMP2P);
+  return Wait < 5000U;
 }
 
 VOID
@@ -2448,6 +2305,100 @@ Tb710fuUcsiPd (
   TbUcsiCmd (UCSI_CMD_SET_PDR | (1ULL << 16) | (2ULL << 23) | BIT25, &Cci);
 }
 
+STATIC
+VOID
+GlinkKick (VOID *Context)
+{
+  MemoryFence ();
+  MmioWrite32 (TB_IPCC_SEND_ID, TB_IPCC_ADSP_GLINK);
+}
+
+STATIC
+VOID
+BatteryMessage (
+  VOID *Context, QcomGlinkChannel *Channel, CONST UINT8 *Data, UINT32 Length
+  )
+{
+  TbGaugeReply (&mGauge, Data, Length);
+}
+
+STATIC
+VOID
+StartLink (VOID)
+{
+  STATIC CONST QcomGlinkClient Client = { NULL, BatteryMessage };
+  volatile UINT32 *Desc;
+  UINT8 *Tx;
+  UINT8 *Rx;
+
+  Desc = (volatile UINT32 *)SmemItem (478, 32, TRUE);
+  Tx = SmemItem (479, TB_GLINK_FIFO_SIZE, TRUE);
+  if ((Desc == NULL) || (Tx == NULL)) {
+    return;
+  }
+  // RX is owned by ADSP. Do not preallocate item 480 on its behalf.
+  Rx = SmemItem (480, TB_GLINK_FIFO_SIZE, FALSE);
+  QcomGlinkFifo Out = { &Desc[1], &Desc[0], Tx, TB_GLINK_FIFO_SIZE };
+  QcomGlinkFifo In  = { &Desc[3], &Desc[2], Rx, Rx ? TB_GLINK_FIFO_SIZE : 0 };
+  qcom_glink_init (&mGlink, Out, In, GlinkKick, NULL);
+  mBatteryChannel = qcom_glink_channel (
+      &mGlink, "PMIC_RTR_ADSP_APPS", sizeof (mBatteryBuffers[0]),
+      ARRAY_SIZE (mBatteryBuffers), &mBatteryBuffers[0][0], &Client, NULL, 0);
+  MmioWrite32 (TB_IPCC_RECV_ENABLE, TB_IPCC_ADSP_GLINK);
+  MmioWrite32 (TB_IPCC_RECV_ENABLE, TB_IPCC_SMP2P);
+  qcom_glink_poll (&mGlink);
+}
+
+VOID
+TbChargeStart (VOID)
+{
+  Tb710fuSmp2pInit ();
+  if ((mSmp2pOutPhys == 0) || EFI_ERROR (Tb710fuAdspPilBringUp ()) ||
+      !Tb710fuSmp2pWait ()) {
+    return;
+  }
+  // The lab probe and the production client cannot own the same FIFOs.
+  if (mGlinkOpen) {
+    Tb710fuGlinkOpen ();
+    Tb710fuQrtrPdr ();
+    Tb710fuUcsiPd ();
+    return;
+  }
+  StartLink ();
+}
+
+VOID
+TbChargePoll (UINT32 Now, TB_CHARGE_VIEW *View)
+{
+  UINT32 Request[6];
+  if ((mBatteryChannel == NULL) || mGlink.broken) {
+    TbGaugeLinkDown (&mGauge);
+    TbGaugeView (&mGauge, Now, View);
+    return;
+  }
+  if (mGlink.rx.data == NULL) {
+    UINT8 *Rx = SmemItem (480, TB_GLINK_FIFO_SIZE, FALSE);
+    if (Rx != NULL) {
+      qcom_glink_set_rx (&mGlink, Rx, TB_GLINK_FIFO_SIZE);
+    }
+  }
+  mGauge.Now = Now;
+  qcom_glink_poll (&mGlink);
+  if (mBatteryChannel->up && !mGlink.broken) {
+    if (TbGaugeRequest (&mGauge, Request)) {
+      if (qcom_glink_send (&mGlink, mBatteryChannel, Request, sizeof (Request)) == QcomGlinkOk) {
+        mGauge.Sent = Now;
+        mGauge.Pending = TRUE;
+      }
+    }
+    qcom_glink_poll (&mGlink);
+  }
+  if (!mBatteryChannel->up || mGlink.broken) {
+    TbGaugeLinkDown (&mGauge);
+  }
+  TbGaugeView (&mGauge, Now, View);
+}
+
 VOID
 Tb710fuPilLog (
   IN CONST CHAR8 *Text
@@ -2555,12 +2506,6 @@ TbEspDeleteFlag (
 /* PM8550B ADC5 Gen3 raw channel read (mirrors Tb710fuBatteryDxe.c) for
  * charging power calibration from ESP-loaded MENU.EFI (no FD reflash).
  * PcdAdc5Sid=0 (PMK8550 SDAM @0x9000), PcdPmicChargerSid=7 (PM8550B). */
-#define TB_ADC5_HS          0x45U
-#define TB_ADC5_STATUS1     0x46U
-#define TB_ADC5_DATA0       0x5CU
-#define TB_ADC5_EOC_CLR     0x4BU
-#define TB_ADC5_SID_REG     0x4FU
-#define TB_ADC5_CONV_REQ    0xE5U
 #define TB_ADC5_IIN_SMB     0x19U
 #define TB_ADC5_USB_SNS_V16 0x11U
 #define TB_ADC5_SMB_ICHG    0x1BU
@@ -2578,58 +2523,20 @@ TbChgAdcRead (
   OUT UINT16  *Code
   )
 {
-  UINT8   Config[7];
-  UINT8   Value;
-  UINTN   Poll;
-  UINTN   Index;
-  UINT16  Base = 0x9000U;
-  UINT8   SdamSid = 0U;
-  UINT8   TargetSid = 7U;
-  EFI_STATUS Status;
+  // Keep the lab diagnostics on their original single pass and SDAM.
+  return Adc5ReadChannelAt (0U, 0x9000U, 7U, Channel, FALSE, Code);
+}
 
-  for (Poll = 0; Poll < 150U; Poll++) {
-    if (!EFI_ERROR (Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + TB_ADC5_HS), &Value)) &&
-        (Value == 0x01U)) {
-      break;
-    }
-    MicroSecondDelay (100U);
+UINT32
+TbChargeUsbMv (VOID)
+{
+  UINT16 Raw;
+  if (EFI_ERROR (Tb710fuPmicInitialize ()) ||
+      EFI_ERROR (Adc5ReadChannel (ADC5_USB_SNS_V_16, TRUE, &Raw)) ||
+      (Raw > 0x70E4U)) {
+    return MAX_UINT32;
   }
-  if (Poll == 150U) {
-    return EFI_TIMEOUT;
-  }
-  for (Index = 0; Index < 7U; Index++) {
-    Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + TB_ADC5_SID_REG + Index), &Config[Index]);
-    if (EFI_ERROR (Status)) {
-      return Status;
-    }
-  }
-  Config[0] = TargetSid & 0x0FU;
-  Config[1] = 0x80U;
-  Config[2] = 0x01U;
-  Config[5] = Channel;
-  if ((Config[3] & 0x30U) == 0U) {
-    Config[3] |= 0x08U;
-  }
-  Config[4] |= 0x80U;
-  Config[6] &= 0x0FU;
-  Tb710fuPmicWrite16 (SdamSid, (UINT16)(Base + TB_ADC5_SID_REG), (UINT16)(Config[0] | (Config[1] << 8U)));
-  Tb710fuPmicWrite16 (SdamSid, (UINT16)(Base + TB_ADC5_SID_REG + 2U), (UINT16)(Config[2] | (Config[3] << 8U)));
-  Tb710fuPmicWrite16 (SdamSid, (UINT16)(Base + TB_ADC5_SID_REG + 4U), (UINT16)(Config[4] | (Config[5] << 8U)));
-  Tb710fuPmicWrite8  (SdamSid, (UINT16)(Base + TB_ADC5_SID_REG + 6U), Config[6]);
-  Tb710fuPmicWrite8  (SdamSid, (UINT16)(Base + TB_ADC5_CONV_REQ), 0x01U);
-  for (Poll = 0; Poll < 500U; Poll++) {
-    if (!EFI_ERROR (Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + TB_ADC5_STATUS1), &Value)) &&
-        ((Value & 0x01U) != 0U)) {
-      break;
-    }
-    MicroSecondDelay (1000U);
-  }
-  if (Poll == 500U) {
-    return EFI_TIMEOUT;
-  }
-  Status = Tb710fuPmicRead16 (SdamSid, (UINT16)(Base + TB_ADC5_DATA0), Code);
-  Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + TB_ADC5_EOC_CLR), 0x01U);
-  return Status;
+  return AdcCodeToMicrovolts (Raw) * 16U / 1000U;
 }
 
 VOID
@@ -2713,7 +2620,8 @@ Tb710fuDiagAutoExit (
 
 /* Calibrated from TB710FU live CAL vs Arch telemetry (§781cz):
  *   ADC5_IIN_SMB(0x19) * 4100/1280 gives true USB input current (~4.83A @ 9V PD).
- *   ADC5_USB_SNS_V16(0x11) is unusable in UEFI (aliases 0x1B, reads ~15V at 9V PD).
+ *   A single USB_SNS_V16(0x11) conversion can alias 0x1B (~15V at 9V PD).
+ *   Only the entry gate uses settled readings, never to infer PD power.
  *   USB PD voltage is 9.0V nominal; charger efficiency ~0.88 => 4.83A*9V*0.88=38.3W.
  *   ADC5_SMB_ICHG(0x1B) * 4100/640 gives battery charge current (~6.0A). */
 UINT32
