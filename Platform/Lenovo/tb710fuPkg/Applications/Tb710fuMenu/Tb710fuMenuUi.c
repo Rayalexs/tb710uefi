@@ -2253,7 +2253,8 @@ UiRenderCharger (
   CHAR8   Buf[32];
   UINT32  MainColor = CHG_COL_GREEN;
   UINT32  HiColor = CHG_COL_GREEN_HI;
-  UINT32  Pct = (Percent > 100U) ? 100U : Percent;
+  BOOLEAN Known = Percent <= 100U;
+  UINT32  Pct = Known ? Percent : 0U;
 
   X0 = Cx - Bound;
   Y0 = Cy - Bound;
@@ -2318,17 +2319,18 @@ UiRenderCharger (
     FillRectSolid (Surface, Rx, Ry, Rw, Rh, CHG_COL_BG);
     DrawProgressRing (Surface, Cx, Cy, RingR, RingT, Pct, MainColor, HiColor);
 
-    AsciiSPrint (Buf, sizeof (Buf), "%d", (INT32)Pct);
-    ChgAaText (Surface, Buf, Cx, Cy - DigitH / 2, DigitH, CHG_COL_WHITE);
-
+    if (Known) {
+      AsciiSPrint (Buf, sizeof (Buf), "%d", (INT32)Pct);
+      ChgAaText (Surface, Buf, Cx, Cy - DigitH / 2, DigitH, CHG_COL_WHITE);
+    } else {
+      // An unavailable gauge is neither a flat pack nor an estimate from VBAT.
+      DrawTextCentered (Surface, L"--", Cx, Cy - DigitH / 4, CHG_COL_SUBTEXT, FONT_TITLE);
+    }
     if (Charging) {
-      /* Bolt shifted right by 1 SDF char width (0.75*WattH); no power text.
-       * Show "PD" right of the bolt only for PD fast charge. */
-      DrawBoltAA (Surface, Cx - 17 * WattH / 8, RowY - WattH / 4, WattH * 3 / 2, MainColor);
-      if (Pd) {
-        /* Shift PD left by half a character width (3*WattH/8) */
-        ChgAaText (Surface, "PD", Cx - WattH / 8, RowY, WattH, CHG_COL_SUBTEXT);
-      }
+      DrawBoltAA (Surface, Pd ? Cx - WattH : Cx, RowY - WattH / 4, WattH * 3 / 2, MainColor);
+    }
+    if (Pd) {
+      DrawTextCentered (Surface, L"PD", Charging ? Cx + WattH / 2 : Cx, RowY, CHG_COL_WHITE, FONT_TITLE);
     }
     (VOID)PowerMw;
     BlitRect (Surface, Rx, Ry, Rw, Rh);

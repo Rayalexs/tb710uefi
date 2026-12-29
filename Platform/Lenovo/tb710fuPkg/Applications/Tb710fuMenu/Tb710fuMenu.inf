@@ -19,6 +19,9 @@
   Tb710fuMenuConfig.c
   Tb710fuMenuUi.c
   Tb710fuAdspPil.c
+  QcomSmem.c
+  QcomGlink.c
+  Tb710fuCharge.c
 
 [Packages]
   MdePkg/MdePkg.dec
