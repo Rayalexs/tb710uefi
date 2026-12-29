@@ -89,6 +89,7 @@ STATIC UINT32                         mChgBaseMv = 0U;  /* battery.cap resting m
 STATIC UINT32                         mChgOnCount = 0U; /* debounce charging gate */
 STATIC BOOLEAN                        mChgPd = FALSE;   /* PD fast-charge inferred from VBAT */
 STATIC UINT32                         mChgSocMilliPct = 0U; /* bounded SOC estimate */
+STATIC UINT32                         mChgInputPowerMw = 0U; /* calibrated USB input power */
 STATIC TB710FU_PANEL_POWER_PROTOCOL  *mPanelPower;
 STATIC EFI_SERIAL_IO_PROTOCOL        *mSerial;
 
@@ -379,6 +380,7 @@ RefreshBatteryState (
       mChgPd = ((mChgOnCount >= 3U) &&
                 (Info.VoltageMv >= mChgBaseMv + 90U));
       mUiState.BatteryPowerMw = (mChgOnCount >= 3U) ? 1000U : 0U;
+      mChgInputPowerMw = (mChgOnCount >= 3U) ? Info.PowerMw : 0U;
       {
         STATIC UINTN DiagCount = 0;
         if (DiagCount < 24U) {
@@ -394,6 +396,11 @@ RefreshBatteryState (
       }
     } else {
       mUiState.BatteryPowerMw = 0U;
+      /* Hold last valid power across transient ADC5 GetInfo failures
+       * (observed after ~120s of continuous charging); mChgOnCount also
+       * stays at its last valid value, and unplug shutdown cannot fire
+       * because VBAT overvoltage remains above BaseMv+60. No SDAM writes
+       * from MENU.EFI: PBS/ADSP owns SDAM for PD negotiation. */
     }
   }
 }
@@ -1880,29 +1887,38 @@ RunUefiChargerUi (
       Tb710fuVbusProbe ();
       RefreshBatteryState ();
       if (HasBase && (mChgOnCount >= 3U)) {
-        /* Bounded slow SOC estimate up to 80% charge limit:
-         * charging overvoltage above BaseMv+60 at 0.03%/mV, eased in. */
-        UINT32 OverMv = (mUiState.BatteryMv > mChgBaseMv + 60U)
-          ? (mUiState.BatteryMv - mChgBaseMv - 60U) : 0U;
-        UINT32 Target = BasePct * 1000U + OverMv * 30U;
-        if (Target > 80000U) {
-          Target = 80000U;
+        /* Energy/coulomb integration anchored on ESP battery.cap QBG baseline.
+         * Info.PowerMw reads ~0.81x of real USB input power (38W vs external
+         * 47W bulk, 30W vs 37W after 60% SOC taper), so effective factor =
+         * 0.88 efficiency / 0.81 = 1.09 against 8860mAh x 3.85V = 34100mWh.
+         * Two-stage calibration: 40%->72% (~10min @47W + ~7min @37W) matches QBG.
+         * DeltaMilliPct = PmW * 1.09 * dt_ms / 3600000 * 100000 / 34100mWh. */
+        UINT32 PmW = mChgInputPowerMw;
+        UINT32 Delta;
+        if (PmW > 60000U) {
+          PmW = 60000U;
         }
-        if (Target > mChgSocMilliPct) {
-          UINT32 Step = (Target - mChgSocMilliPct) / 20U + 1U;
-          mChgSocMilliPct += Step;
-          if (mChgSocMilliPct > Target) {
-            mChgSocMilliPct = Target;
-          }
+        Delta = (UINT32)(((UINT64)PmW * 109ULL * CHG_POLL_MS * 100000ULL) /
+                         (100ULL * 3600000ULL * 34100ULL));
+        mChgSocMilliPct += Delta;
+        if (mChgSocMilliPct > 80000U) {
+          mChgSocMilliPct = 80000U;
         }
       }
       RawPct = HasBase
         ? (mChgSocMilliPct / 1000U)
         : mUiState.BatteryPercent;
-      if (mUiState.HasBattery) {
+      if (HasBase || mUiState.HasBattery) {
+        /* Energy integration is monotonic and smooth: update on every
+         * integer percent step (about 37s at 38W) so the UI does not stay
+         * frozen for 75s due to the old +2/-3 noisy-voltage hysteresis.
+         * HasBase keeps the display alive even when BatteryDxe GetInfo()
+         * fails after ~120s of charging (mChgInputPowerMw held, integration
+         * continues); keep old hysteresis only for voltage-only fallback. */
         if ((DisplayPct == 0xFFFFFFFFU) ||
-            (RawPct >= DisplayPct + 2U) ||
-            (RawPct + 3U <= DisplayPct))
+            (HasBase && (RawPct != DisplayPct)) ||
+            (!HasBase && ((RawPct >= DisplayPct + 2U) ||
+                          (RawPct + 3U <= DisplayPct))))
         {
           DisplayPct = RawPct;
           Dirty = TRUE;

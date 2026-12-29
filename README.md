@@ -34,10 +34,10 @@
 | ESP 外置菜单 `MENU.EFI`（3 s 倒计时中文菜单，SDF 抗锯齿中文字库） | ✅ **实机验证**：日常更新只需替换 `\EFI\TB710FU\MENU.EFI` |
 | 原厂安卓从 ESP 直接交棒（`\EFI\TB710FU\ANDROID.IMG` → `0x90000000`） | ✅ **实机验证**：ADB 在线；位置无关 ARM64 Image，不切槽、不重启、不碰 GPT |
 | Linux 从 ESP GRUB 启动（`\EFI\BOOT\BOOTAA64.EFI` → Arch 内核/initrd/DTB） | ✅ **实机验证**：GRUB `timeout=0` 隐藏菜单，默认 3 s 超时进 Arch |
-| 纯 UEFI 关机 PD 快充（SDAM_5/6 PON 判据 + ADSP PIL/QMP/SMP2P/GLINK 自主 PD 协商） | ✅ **实机验证**：无需 Linux/initramfs，外接表实测 **35–38 W**；粗体电量数字限幅缓升 80% + 闪电与粗体 `PD`；长按电源 2 s 回菜单、VBAT 门控拔电 4 s 自动关机；交棒安卓时等长中和 `androidboot.mode=charger` |
+| 纯 UEFI 关机 PD 快充（SDAM_5/6 PON 判据 + ADSP PIL/QMP/SMP2P/GLINK 自主 PD 协商） | ✅ **实机验证**：无需 Linux/initramfs，外接表实测 **35–38 W**；粗体电量数字按已标定输入功率能量积分至 80% 充电上限 + 闪电与粗体 `PD`；长按电源 2 s 回菜单、VBAT 门控拔电 4 s 自动关机；交棒安卓时等长中和 `androidboot.mode=charger` |
 | 免解锁 AVB testkey 链（锁 BL 更新 `boot_a`） | ✅ **实机验证**：`unlocked:no` / `flash.locked=1` / `verifiedbootstate=green` |
 | 显示（复用 ABL 扫描输出发布 GOP，3200×2000 / 32bpp，静默启动） | ✅ **实机验证** |
-| 电池（PMK8550 `SID 0` + PM8550B `SID 7`；ADC5 EOC 清除 + 二次转换丢弃首次） | ✅ **实机验证**：电量基线取 ESP `battery.cap`；UEFI 阶段无真实功率/PD 电压遥测源，故不显示假功率 |
+| 电池（PMK8550 `SID 0` + PM8550B `SID 7`；ADC5 EOC 清除 + 二次转换丢弃首次） | ✅ **实机验证**：电量基线取 ESP `battery.cap`，充电中用已标定的 `Info.PowerMw` 做能量积分；不显示假瓦数（UI 仅显示电量与 `PD`） |
 | 触控（NT36532 轮询，TLMM GPIO Bit-Bang SPI4 + 内置 FV 固件兜底） | ✅ 内置 `novatek_nt36532_fw.bin` |
 | 面板电源 / 背光（i2c6：AW37504 + SY7758 探测） | ✅ **实机验证** |
 | 按键（SPMI 采样 + SimpleTextIn/InputEx） | ✅ **实机验证** |
@@ -64,11 +64,14 @@
   `pack_boot_a_esp_android.py` 继承设备 AVB 基线（`SHA256_RSA4096`、salt `b344ddc1…`、
   rollback `1736035200`、三条 prop）用同一 testkey 重签 `boot_a`，锁着的 ABL 验签通过。
   详见 `docs/SINGLE-SLOT-ESP-BOOT.md` §8。
-- **关机 PD 快充要点**：电量基线取 ESP `\EFI\TB710FU\battery.cap`；`VBAT > BaseMv + 60mV`
-  且连续 3 次 500 ms 采样确认充电，按 `0.03%/mV` 限幅缓升至 80% 上限；不显示假功率数字，
+- **关机 PD 快充要点**：电量基线取 ESP `\EFI\TB710FU\battery.cap`（QBG 真值）；`VBAT > BaseMv + 60mV`
+  且连续 3 次 500 ms 采样确认充电后，按已标定的 `Info.PowerMw`（约为外接表 0.81×）做能量积分
+  （`PmW × 1.09 × 500ms × 100 / 3600000 / 34100mWh`，88% 效率、8860 mAh × 3.85 V，上限 80%、
+  每 1% 重绘）；`GetInfo()` 失败时保持最后有效功率且显示门控 `HasBase || HasBattery`，
+  全程零 SDAM 写入（避免与 PBS/ADSP 的 PD 协商争用）。不显示假功率数字，
   仅在 `VBAT >= BaseMv + 90mV` 推断为 PD 快充时于闪电右侧显示粗体 `PD`；
-  UEFI 阶段 SID7 充电器寄存器全不可读、ADC5 VBUS 通道恒 0、ADSP QRTR 无回应，
-  因此不存在真实功率/PD 电压遥测源；`PD_*` 测试接口仅在生产态函数首部早返回关闭，源码全保留。
+  UEFI 阶段 SID7 充电器寄存器全不可读、ADSP QRTR 无回应，不存在直接 VBUS/IIN 遥测源；
+  `PD_*` 测试接口仅在生产态函数首部早返回关闭，源码全保留。
 - **Recovery 与切槽已废止**：`ACTION_RECOVERY` 返回 `EFI_UNSUPPORTED`，`resetslot` 返回
   `resetslot: retired (single-slot ESP boot)`，工具页原「重设 A/B 槽位」卡片标记「已移除」。
 
