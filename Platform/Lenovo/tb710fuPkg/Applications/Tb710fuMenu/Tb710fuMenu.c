@@ -44,6 +44,7 @@
 #include "Library/Tb710fuPmicLib.h"
 
 #include "Tb710fuCharge.h"
+#include "Tb710fuChargerBacklight.h"
 
 /* Path A: ADSP PIL bring-up (Tb710fuAdspPil.c) */
 BOOLEAN    Tb710fuForceChargerOnce (VOID);
@@ -1691,6 +1692,35 @@ ChargerFlushBlack (
   }
 }
 
+STATIC
+VOID
+ChargerScreen (
+  IN BOOLEAN               On,
+  IN CONST TB_CHARGE_VIEW  *View,
+  IN UINT32                NowMs
+  )
+{
+  TB_BL_RESULT Result;
+  CHAR8        Line[64];
+
+  // Keep the DSI pipeline running. Commit black before extinguishing both
+  // strings and paint the current battery frame before restoring light.
+  if (On) {
+    ChargerFlushFrame (View->Percent, View->Charging, View->Pd, NowMs);
+  } else {
+    ChargerFlushBlack ();
+  }
+  gBS->Stall (60000);
+  Result = TbChargeBacklight (mPanelPower, On);
+  AsciiSPrint (Line, sizeof (Line), "CHARGER: backlight on=%u verified=%u rc=%u\r\n",
+               (UINT32)On, (UINT32)(Result == TbBlVerified), (UINT32)Result);
+  SerialPrint (Line);
+  if (On) {
+    gBS->Stall (30000);
+    ChargerFlushFrame (View->Percent, View->Charging, View->Pd, NowMs);
+  }
+}
+
 /** This path can start the ADSP even when the link never comes up.
     After hardware preparation use a cold reset, never a direct OS exit. */
 STATIC
@@ -1702,9 +1732,6 @@ RunUefiChargerUi (
   #define CHG_FRAME_MS      50U
   #define CHG_TIMEOUT_MS    15000U
   #define CHG_LONG_MS       2000U
-  #define CHG_BL_LEVEL      1400U
-  #define CHG_BL_DIM        1U     /* keep DSI unblank: backlight 1/4080 is visually off,
-                                    * avoiding XBL splash reload on panel wake */
 
   TB_CHARGE_VIEW View = { .Percent = TB_CHARGE_UNKNOWN };
   UINT32  NowMs = 0;
@@ -1737,14 +1764,8 @@ RunUefiChargerUi (
   Tb710fuAossQmpPrepare ();
   TbChargeStart ();
   Tb710fuChargerDiagDump ();
-  ChargerFlushFrame (View.Percent, View.Charging, View.Pd, 0);
+  ChargerScreen (TRUE, &View, NowMs);
   Tb710fuPilLog ("CHARGER: UI FIRST FRAME\n");
-  gBS->Stall (60000);
-  if (mPanelPower != NULL) {
-    mPanelPower->SetBrightness (mPanelPower, CHG_BL_LEVEL);
-  }
-  gBS->Stall (30000);
-  ChargerFlushFrame (View.Percent, View.Charging, View.Pd, 0);
 
   while (TRUE) {
     TB710FU_KEY_STATE  Keys;
@@ -1766,6 +1787,11 @@ RunUefiChargerUi (
       PowerHeldMs += CHG_FRAME_MS;
     }
     if (!ResetFailed && (Volume || (Power && (PowerHeldMs >= CHG_LONG_MS)))) {
+      // A volume-key reset can start while both backlights are off.
+      ChargerScreen (TRUE, &View, NowMs);
+      ScreenOn = TRUE;
+      ScreenOnMs = NowMs;
+      Dirty = FALSE;
       TB_MENU_ONCE[1] = ~TB_MENU_ONCE_MAGIC;
       TB_MENU_ONCE[0] = TB_MENU_ONCE_MAGIC;
       MemoryFence ();
@@ -1782,11 +1808,7 @@ RunUefiChargerUi (
     View = Next;
     if (View.Unplugged) {
       SerialPrint ("CHARGER: unplugged -> shutdown\r\n");
-      ChargerFlushBlack ();
-      gBS->Stall (60000);
-      if (mPanelPower != NULL) {
-        mPanelPower->SetBrightness (mPanelPower, 0);
-      }
+      ChargerScreen (FALSE, &View, NowMs);
       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
       (VOID)MenuSmc4 (0x84000008ULL, 0, 0, 0, NULL);
       while (TRUE) {
@@ -1799,12 +1821,7 @@ RunUefiChargerUi (
                      (View.Full && (NowMs - ScreenOnMs >= 5000U))))
     {
       ScreenOn = FALSE;
-      /* Blit the black screen BEFORE turning backlight off (no stale icon) */
-      ChargerFlushBlack ();
-      gBS->Stall (60000);
-      if (mPanelPower != NULL) {
-        mPanelPower->SetBrightness (mPanelPower, CHG_BL_DIM);
-      }
+      ChargerScreen (FALSE, &View, NowMs);
       Dirty = TRUE;
     }
 
@@ -1813,25 +1830,15 @@ RunUefiChargerUi (
       if (!ScreenOn) {
         ScreenOn = TRUE;
         ScreenOnMs = NowMs;
-        ChargerFlushFrame (View.Percent, View.Charging, View.Pd, NowMs);
-        gBS->Stall (60000);
-        if (mPanelPower != NULL) {
-          mPanelPower->SetBrightness (mPanelPower, CHG_BL_LEVEL);
-        }
-        gBS->Stall (30000);
-        ChargerFlushFrame (View.Percent, View.Charging, View.Pd, NowMs);
+        ChargerScreen (TRUE, &View, NowMs);
         Dirty = FALSE;
       }
     }
     if (!Power) {
-      if (LastPower && (PowerHeldMs >= 150U) && (PowerHeldMs < CHG_LONG_MS) && StartedOn) {
+      if (ScreenOn && LastPower && (PowerHeldMs >= 150U) && (PowerHeldMs < CHG_LONG_MS) && StartedOn) {
         ScreenOn = FALSE;
         ScreenOnMs = NowMs;
-        ChargerFlushBlack ();
-        gBS->Stall (60000);
-        if (mPanelPower != NULL) {
-          mPanelPower->SetBrightness (mPanelPower, CHG_BL_DIM);
-        }
+        ChargerScreen (FALSE, &View, NowMs);
         Dirty = TRUE;
       }
       PowerHeldMs = 0;
