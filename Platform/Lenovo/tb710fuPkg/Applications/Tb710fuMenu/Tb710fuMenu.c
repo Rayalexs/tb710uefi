@@ -1864,6 +1864,7 @@ UefiMain (
   UINT32               LastSeconds;
   UINT32               BatteryTickMs;
   UINT64               ChargeStart = 0;
+  UINT32               RetryUsbAt = 1500U;
   BOOLEAN              TouchTap;
   INT32                TapX;
   INT32                TapY;
@@ -1908,7 +1909,7 @@ UefiMain (
   mBootPath = MenuRequested ? TbMenuHold : TbMenuNormal;
   if (ChargerPon && !MenuRequested) {
     UsbMv = TbChargeUsbMv ();
-    mBootPath = TbVbusPresent (UsbMv) ? TbMenuChargeWindow : TbMenuHold;
+    mBootPath = ((UsbMv == MAX_UINT32) || TbVbusPresent (UsbMv)) ? TbMenuChargeWindow : TbMenuHold;
   }
 
   ZeroMem (&mUiState, sizeof (mUiState));
@@ -2270,8 +2271,21 @@ UefiMain (
 
     // The USB host may attach after the initial record. Repeat once, with
     // the current path, without using CDC presence to infer boot intent.
-    if (!RepeatedEntry && ChargerPon &&
-        (((mBootPath == TbMenuChargeWindow) ? ElapsedMs : BatteryTickMs) >= 1500U)) {
+    // A cold plug can precede the ADC service. Only retry an unavailable
+    // sample, never a measured disconnect, and never restart the countdown.
+    if ((mBootPath == TbMenuChargeWindow) && (UsbMv == MAX_UINT32) &&
+        (ElapsedMs >= RetryUsbAt) && (ElapsedMs < TimeoutMs)) {
+      UsbMv = TbChargeUsbMv ();
+      RetryUsbAt = ElapsedMs + 2000U;
+      if ((UsbMv != MAX_UINT32) && !TbVbusPresent (UsbMv)) {
+        mBootPath = TbMenuHold;
+        TimeoutMs = 0;
+        ElapsedMs = 0;
+      }
+      PrintEntry (ChargerPon, MenuRequested, UsbMv, TimeoutMs);
+      RepeatedEntry = TRUE;
+    } else if (!RepeatedEntry && ChargerPon &&
+               (((mBootPath == TbMenuChargeWindow) ? ElapsedMs : BatteryTickMs) >= 1500U)) {
       PrintEntry (ChargerPon, MenuRequested, UsbMv, TimeoutMs);
       RepeatedEntry = TRUE;
     }
@@ -2281,7 +2295,10 @@ UefiMain (
       BOOLEAN Busy;
       // Recheck immediately before opening the charger. VBUS can
       // disappear while the picker is up and a conversion can take time.
-      UsbMv = TbChargeUsbMv ();
+      // An unresolved first sample must not turn into a single-read start.
+      if (TbVbusPresent (UsbMv)) {
+        UsbMv = TbChargeUsbMv ();
+      }
       // Do not strand a user in a charger that requires a key to exit.
       Busy = !PollEdges (&Now, &TouchTap, &TapX, &TapY) ||
              Now.Power || Now.VolumeUp || Now.VolumeDown || mTouchDownLatch || TouchTap ||
